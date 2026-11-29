@@ -40,6 +40,30 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
       - run: cargo xtask check lint
 
+  verify:
+    name: verify (Kani + TLA+)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: ./.github/actions/rust
+        with:
+          target: x86_64-unknown-linux-gnu
+          cache-key: verify-x86_64-unknown-linux-gnu
+      - name: Install Kani and TLC
+        shell: bash
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+          mkdir -p "${HOME}/.local/share/tlaplus"
+          source utils/deps/common.sh
+          deps_curl -o "${HOME}/.local/share/tlaplus/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      - name: Run formal verification
+        env:
+          CHECK_TIMEOUT_SECONDS: "900"
+        run: cargo xtask check verify
+
   build:
     name: build (${{ matrix.platform }})
     needs: lint

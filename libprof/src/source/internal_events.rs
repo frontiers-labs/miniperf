@@ -6,11 +6,8 @@ use crate::SourceStatus;
 /// The self-contained collector inside the profiled process: activated purely
 /// through the child environment, it writes its own event tables into the
 /// session directory. Nothing runs on this side.
-pub struct InternalEventsSource {
-    /// Whether the target was compiled with roofline loop instrumentation, in
-    /// which case the collector reports loop boundaries as well.
-    pub roofline_instrumented: bool,
-}
+#[derive(Default)]
+pub struct InternalEventsSource;
 
 impl Source for InternalEventsSource {
     fn declare(&self) -> SourceDecl {
@@ -33,12 +30,6 @@ impl Source for InternalEventsSource {
             env.push((
                 "MPERF_COLLECTOR_LIBRARY".to_string(),
                 library.to_string_lossy().into_owned(),
-            ));
-        }
-        if self.roofline_instrumented {
-            env.push((
-                "MPERF_COLLECTOR_ROOFLINE_INSTRUMENTED".to_string(),
-                "1".to_string(),
             ));
         }
         env

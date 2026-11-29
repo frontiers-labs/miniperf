@@ -2,127 +2,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use mperf_data::{EventType, ProcMapEntry, RecordInfo, ScenarioInfo};
+use mperf_data::{ProcMapEntry, RecordInfo, ScenarioInfo};
 use object::{Object, ObjectSegment};
 use serde::Deserialize;
-use store::EventKind;
 
 use crate::utils;
 use store::{Columns, Session as Tables};
 
-#[derive(Default)]
-struct RooflineLoopInfo {
-    id: u64,
-    pid: u32,
-    tid: u32,
-    file_name: u64,
-    func_name: u64,
-    line: u32,
-    start: i64,
-    bytes_load: i64,
-    bytes_store: i64,
-    scalar_int_ops: i64,
-    scalar_float_ops: i64,
-    scalar_double_ops: i64,
-    vector_int_ops: i64,
-    vector_float_ops: i64,
-    vector_double_ops: i64,
-}
-
-struct Payload {
-    function_id: u64,
-    file_id: u64,
-    line: u32,
-}
-
-/// One row of the recorded `events` table.
-struct TraceEvent {
-    timestamp: i64,
-    event_id: u64,
-    instance: u64,
-    parent_id: u64,
-    flow_id: u64,
-    kind: u8,
-    pid: u32,
-    tid: u32,
-    value: i64,
-}
-
-struct RooflineData {
-    baseline_pid: i32,
-    instrumented_pid: i32,
-    loops: HashMap<u64, RooflineLoopInfo>,
-    runs: Vec<(RooflineLoopInfo, i64)>,
-    ops: Vec<RooflineLoopInfo>,
-}
-
-impl RooflineData {
-    fn consume(
-        &mut self,
-        event: &TraceEvent,
-        payloads: &HashMap<u64, Payload>,
-        names: &HashMap<u64, String>,
-    ) -> Result<()> {
-        if event.kind == EventKind::Begin as u8 {
-            let payload = payloads.get(&event.event_id).ok_or_else(|| {
-                anyhow::anyhow!("roofline loop start has no payload {}", event.event_id)
-            })?;
-            self.loops.insert(
-                event.instance,
-                RooflineLoopInfo {
-                    id: event.instance,
-                    pid: event.pid,
-                    tid: event.tid,
-                    file_name: payload.file_id,
-                    func_name: payload.function_id,
-                    line: payload.line,
-                    start: event.timestamp,
-                    ..RooflineLoopInfo::default()
-                },
-            );
-            return Ok(());
-        }
-        if event.kind == EventKind::End as u8 {
-            let loop_info = self.loops.remove(&event.flow_id).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "roofline loop end references unknown loop {}",
-                    event.flow_id
-                )
-            })?;
-            if event.pid as i32 == self.baseline_pid {
-                self.runs.push((loop_info, event.timestamp));
-            } else if event.pid as i32 == self.instrumented_pid {
-                self.ops.push(loop_info);
-            }
-            return Ok(());
-        }
-        if event.kind != EventKind::Counter as u8 {
-            return Ok(());
-        }
-        let name = names.get(&event.event_id).map(String::as_str).unwrap_or("");
-        let Some(ty) = utils::event_type_from_name(name) else {
-            return Ok(());
-        };
-        let loop_info = self.loops.get_mut(&event.parent_id).ok_or_else(|| {
-            anyhow::anyhow!(
-                "roofline event references unknown parent {}",
-                event.parent_id
-            )
-        })?;
-        match ty {
-            EventType::RooflineBytesLoad => loop_info.bytes_load = event.value,
-            EventType::RooflineBytesStore => loop_info.bytes_store = event.value,
-            EventType::RooflineScalarIntOps => loop_info.scalar_int_ops = event.value,
-            EventType::RooflineScalarFloatOps => loop_info.scalar_float_ops = event.value,
-            EventType::RooflineScalarDoubleOps => loop_info.scalar_double_ops = event.value,
-            EventType::RooflineVectorIntOps => loop_info.vector_int_ops = event.value,
-            EventType::RooflineVectorFloatOps => loop_info.vector_float_ops = event.value,
-            EventType::RooflineVectorDoubleOps => loop_info.vector_double_ops = event.value,
-            _ => {}
-        }
-        Ok(())
-    }
-}
+type ThreadInterval = (u32, u64, u64);
 
 /// Cumulative system-wide DRAM bytes recorded during the timed run, as a
 /// step-free curve that can be integrated over an arbitrary time window.
@@ -180,18 +67,22 @@ impl BandwidthTimeline {
     }
 }
 
-/// Derived Roofline tables: the raw compiler-backend tables plus
-/// `roofline_loops`, one row per loop from whichever backend measured it.
+/// Derived Roofline tables: `roofline_loops` and `roofline_loop_threads`
+/// populated from the binary-instrumentation (QEMU / DynamoRIO) accounting
+/// artifacts and native PMU sample timing.
 pub(crate) fn process(tables: &Tables, record_info: &RecordInfo, res_dir: &Path) -> Result<()> {
     let ScenarioInfo::Roofline(info) = &record_info.scenario_info else {
         return Ok(());
     };
-    let (data, names) = load_instrumented_loops(tables, info)?;
-    write_instrumented_tables(tables, &data, res_dir)?;
     let mut rows = Vec::new();
-    match binary_loop_artifact(info, res_dir)? {
-        Some(artifact) => collect_binary_loops(tables, info, artifact, res_dir, &mut rows)?,
-        None => collect_instrumented_loops(&data, &names, res_dir, &mut rows)?,
+    if let Some(artifact) = binary_loop_artifact(info, res_dir)? {
+        collect_binary_loops(tables, info, artifact, res_dir, &mut rows)?;
+    } else if info
+        .method
+        .as_deref()
+        .is_some_and(|method| method.accounting == "qemu" && method.performance == "qemu")
+    {
+        collect_emulated_whole_process(res_dir, &mut rows)?;
     }
     tables.write("roofline_loop_threads", loop_thread_columns(&rows)?)?;
     tables.write("roofline_loops", loop_columns(rows)?)
@@ -244,233 +135,75 @@ fn loop_thread_columns(rows: &[LoopRow]) -> Result<store::arrow::record_batch::R
     columns.finish()
 }
 
-fn load_instrumented_loops(
-    tables: &Tables,
-    info: &mperf_data::RooflineInfo,
-) -> Result<(RooflineData, HashMap<u64, String>)> {
-    let mut data = RooflineData {
-        baseline_pid: info.perf_pid,
-        instrumented_pid: info.inst_pid,
-        loops: HashMap::new(),
-        runs: Vec::new(),
-        ops: Vec::new(),
-    };
-    if !tables.has_table("events") {
-        return Ok((data, HashMap::new()));
-    }
-    let names = utils::load_strings(tables.connection())?;
-    let payloads = load_payloads(tables)?;
-    let mut statement = tables.connection().prepare(
-        "SELECT timestamp, event_id, instance, parent_id, flow_id, \"type\", pid, tid, value
-         FROM events",
-    )?;
-    let events = statement
-        .query_map([], |row| {
-            Ok(TraceEvent {
-                timestamp: row.get(0)?,
-                event_id: row.get(1)?,
-                instance: row.get(2)?,
-                parent_id: row.get(3)?,
-                flow_id: row.get(4)?,
-                kind: row.get(5)?,
-                pid: row.get(6)?,
-                tid: row.get(7)?,
-                value: row.get(8)?,
-            })
-        })?
-        .collect::<store::duckdb::Result<Vec<_>>>()?;
-    for event in &events {
-        data.consume(event, &payloads, &names)?;
-    }
-    Ok((data, names))
+#[derive(Deserialize)]
+struct NativeTimingArtifact {
+    start_ns: u64,
+    end_ns: u64,
 }
 
-/// `roofline_loop_runs` and `roofline_ops`: one row per instrumented loop
-/// execution, keyed by string ids.
-fn write_instrumented_tables(tables: &Tables, data: &RooflineData, res_dir: &Path) -> Result<()> {
-    let mut runs = Columns::default();
-    runs.u64(
-        "unique_id",
-        data.runs.iter().map(|(run, _)| run.id).collect(),
-    );
-    runs.i64(
-        "process_id",
-        data.runs.iter().map(|(run, _)| run.pid as i64).collect(),
-    );
-    runs.i64(
-        "thread_id",
-        data.runs.iter().map(|(run, _)| run.tid as i64).collect(),
-    );
-    runs.u64(
-        "file_name",
-        data.runs.iter().map(|(run, _)| run.file_name).collect(),
-    );
-    runs.u64(
-        "function_name",
-        data.runs.iter().map(|(run, _)| run.func_name).collect(),
-    );
-    runs.i64(
-        "line",
-        data.runs.iter().map(|(run, _)| run.line as i64).collect(),
-    );
-    runs.i64(
-        "loop_start_ts",
-        data.runs.iter().map(|(run, _)| run.start).collect(),
-    );
-    runs.i64(
-        "loop_end_ts",
-        data.runs.iter().map(|(_, end)| *end).collect(),
-    );
+/// Whole-process fallback row for cross-architecture QEMU emulation-analysis
+/// runs where native PMU sampling is unavailable.
+fn collect_emulated_whole_process(res_dir: &Path, rows: &mut Vec<LoopRow>) -> Result<()> {
+    let timing_path = res_dir.join("memory-native.json");
+    let counts_path = res_dir.join("qemu-roofline.counts");
+    if !timing_path.is_file() || !counts_path.is_file() {
+        return Ok(());
+    }
+    let timing: NativeTimingArtifact = serde_json::from_reader(
+        std::fs::File::open(&timing_path)
+            .with_context(|| format!("open '{}'", timing_path.display()))?,
+    )
+    .with_context(|| format!("parse '{}'", timing_path.display()))?;
+    let counts_text = std::fs::read_to_string(&counts_path)
+        .with_context(|| format!("read '{}'", counts_path.display()))?;
+    let mut values = HashMap::new();
+    for line in counts_text.lines().filter(|line| !line.trim().is_empty()) {
+        if let Some((name, raw)) = line.split_once('=')
+            && let Ok(parsed) = raw.parse::<u64>()
+        {
+            values.insert(name, parsed);
+        }
+    }
+    let get = |name: &str| values.get(name).copied().unwrap_or(0);
+    let executable = std::fs::File::open(res_dir.join("qemu-roofline.loops.json"))
+        .ok()
+        .and_then(|file| serde_json::from_reader::<_, BinaryLoopFile>(file).ok())
+        .map(|artifact| artifact.executable)
+        .unwrap_or_default();
+    let duration_ns = timing.end_ns.saturating_sub(timing.start_ns);
     let bandwidth = BandwidthTimeline::load(res_dir)?;
-    runs.i64_opt(
-        "measured_dram_bytes",
-        data.runs
-            .iter()
-            .map(|(run, end)| {
-                bandwidth
-                    .as_ref()
-                    .and_then(|timeline| timeline.bytes_in(&[(run.start as u64, *end as u64)]))
-            })
-            .collect(),
-    );
-    tables.write("roofline_loop_runs", runs.finish()?)?;
-
-    let mut ops = Columns::default();
-    ops.u64("unique_id", data.ops.iter().map(|op| op.id).collect());
-    ops.i64(
-        "process_id",
-        data.ops.iter().map(|op| op.pid as i64).collect(),
-    );
-    ops.i64(
-        "thread_id",
-        data.ops.iter().map(|op| op.tid as i64).collect(),
-    );
-    ops.u64(
-        "file_name",
-        data.ops.iter().map(|op| op.file_name).collect(),
-    );
-    ops.u64(
-        "function_name",
-        data.ops.iter().map(|op| op.func_name).collect(),
-    );
-    ops.i64("line", data.ops.iter().map(|op| op.line as i64).collect());
-    ops.i64(
-        "bytes_load",
-        data.ops.iter().map(|op| op.bytes_load).collect(),
-    );
-    ops.i64(
-        "bytes_store",
-        data.ops.iter().map(|op| op.bytes_store).collect(),
-    );
-    ops.i64(
-        "scalar_int_ops",
-        data.ops.iter().map(|op| op.scalar_int_ops).collect(),
-    );
-    ops.i64(
-        "scalar_float_ops",
-        data.ops.iter().map(|op| op.scalar_float_ops).collect(),
-    );
-    ops.i64(
-        "scalar_double_ops",
-        data.ops.iter().map(|op| op.scalar_double_ops).collect(),
-    );
-    ops.i64(
-        "vector_int_ops",
-        data.ops.iter().map(|op| op.vector_int_ops).collect(),
-    );
-    ops.i64(
-        "vector_float_ops",
-        data.ops.iter().map(|op| op.vector_float_ops).collect(),
-    );
-    ops.i64(
-        "vector_double_ops",
-        data.ops.iter().map(|op| op.vector_double_ops).collect(),
-    );
-    tables.write("roofline_ops", ops.finish()?)
-}
-
-type LoopKey = (u64, u64, u32);
-type ThreadInterval = (u32, u64, u64);
-
-/// One `roofline_loops` row per instrumented source loop: the timed run's
-/// loop executions from every thread give its occupancy, the instrumented
-/// run's counters give its work.
-fn collect_instrumented_loops(
-    data: &RooflineData,
-    names: &HashMap<u64, String>,
-    res_dir: &Path,
-    rows: &mut Vec<LoopRow>,
-) -> Result<()> {
-    let bandwidth = BandwidthTimeline::load(res_dir)?;
-    let key = |info: &RooflineLoopInfo| (info.file_name, info.func_name, info.line);
-    let mut runs: BTreeMap<LoopKey, Vec<ThreadInterval>> = BTreeMap::new();
-    for (run, end) in &data.runs {
-        runs.entry(key(run)).or_default().push((
-            run.tid,
-            run.start.max(0) as u64,
-            (*end).max(0) as u64,
-        ));
-    }
-    let mut ops: BTreeMap<LoopKey, LoopCounts> = BTreeMap::new();
-    for op in &data.ops {
-        let counts = ops.entry(key(op)).or_default();
-        let add = |total: &mut u64, value: i64| *total = total.saturating_add(value.max(0) as u64);
-        add(&mut counts.arch_bytes_load, op.bytes_load);
-        add(&mut counts.arch_bytes_store, op.bytes_store);
-        add(&mut counts.scalar_int_ops, op.scalar_int_ops);
-        add(&mut counts.scalar_float_ops, op.scalar_float_ops);
-        add(&mut counts.scalar_double_ops, op.scalar_double_ops);
-        add(&mut counts.vector_int_ops, op.vector_int_ops);
-        add(&mut counts.vector_float_ops, op.vector_float_ops);
-        add(&mut counts.vector_double_ops, op.vector_double_ops);
-    }
-    for (key, intervals) in runs {
-        let samples = intervals.len() as u64;
-        let timing = LoopTiming::from_intervals(intervals);
-        let name = |id: u64| names.get(&id).cloned();
-        rows.push(LoopRow {
-            module_offset: None,
-            function_name: name(key.1).unwrap_or_else(|| "[unknown loop]".to_owned()),
-            file_name: name(key.0).unwrap_or_default(),
-            line: key.2 as i64,
-            trip_count: None,
-            duration_ns: Some(timing.wall_ns()),
-            cpu_time_ns: Some(timing.cpu_ns),
-            thread_count: timing.threads,
-            accounting_threads: None,
-            timing_samples: samples,
-            timing_relative_error: None,
-            timing_quality: "instrumented",
-            measured_dram_bytes: bandwidth
-                .as_ref()
-                .and_then(|timeline| timeline.bytes_in(&timing.wall)),
-            counts: ops.remove(&key).unwrap_or_default(),
-            threads: Vec::new(),
-        });
-    }
+    rows.push(LoopRow {
+        module_offset: None,
+        function_name: "[QEMU whole process]".to_owned(),
+        file_name: executable,
+        line: 0,
+        trip_count: None,
+        duration_ns: Some(duration_ns),
+        cpu_time_ns: Some(duration_ns),
+        thread_count: 1,
+        accounting_threads: None,
+        timing_samples: 1,
+        timing_relative_error: None,
+        timing_quality: "emulation-analysis",
+        measured_dram_bytes: bandwidth
+            .as_ref()
+            .and_then(|timeline| timeline.bytes_in(&[(timing.start_ns, timing.end_ns)])),
+        counts: LoopCounts {
+            scalar_int_ops: get("scalar_int_ops"),
+            scalar_float_ops: get("scalar_float_ops"),
+            scalar_double_ops: get("scalar_double_ops"),
+            vector_int_ops: get("vector_int_ops"),
+            vector_float_ops: get("vector_float_ops"),
+            vector_double_ops: get("vector_double_ops"),
+            bytes_load: get("dram_bytes_load"),
+            bytes_store: get("dram_bytes_store"),
+            arch_bytes_load: get("bytes_load"),
+            arch_bytes_store: get("bytes_store"),
+            unclassified_instructions: get("unclassified_instructions"),
+        },
+        threads: Vec::new(),
+    });
     Ok(())
-}
-
-fn load_payloads(tables: &Tables) -> Result<HashMap<u64, Payload>> {
-    if !tables.has_table("payloads") {
-        return Ok(HashMap::new());
-    }
-    let mut statement = tables
-        .connection()
-        .prepare("SELECT event_id, function_id, file_id, line FROM payloads")?;
-    let payloads = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, u64>(0)?,
-                Payload {
-                    function_id: row.get(1)?,
-                    file_id: row.get(2)?,
-                    line: row.get(3)?,
-                },
-            ))
-        })?
-        .collect::<store::duckdb::Result<HashMap<_, _>>>()?;
-    Ok(payloads)
 }
 
 #[derive(Deserialize)]

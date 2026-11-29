@@ -229,12 +229,35 @@ struct KPEPDispatch {
         unsafe extern "C" fn(cfg: *mut KPepConfig, buf: *mut usize, size: usize) -> c_int,
 }
 
+struct OwnedKpepDb {
+    kpep: Arc<Container<KPEPDispatch>>,
+    raw: *mut KPepDB,
+}
+
+unsafe impl Send for OwnedKpepDb {}
+unsafe impl Sync for OwnedKpepDb {}
+
+impl OwnedKpepDb {
+    fn as_ptr(&self) -> *mut KPepDB {
+        self.raw
+    }
+}
+
+impl Drop for OwnedKpepDb {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { self.kpep.kpep_db_free(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
 #[derive(Clone)]
 struct KPerfContext {
     kpc: Arc<Container<KPCDispatch>>,
     kperf: Arc<Container<KPerfDispatch>>,
     kpep: Arc<Container<KPEPDispatch>>,
-    db: *mut KPepDB,
+    db: Arc<OwnedKpepDb>,
 }
 
 unsafe impl Send for KPerfContext {}
@@ -444,7 +467,11 @@ impl KPerfContext {
         let kpc: Arc<Container<KPCDispatch>> = kpc.into();
         let kperf: Arc<Container<KPerfDispatch>> = kperf.into();
         let kpep: Arc<Container<KPEPDispatch>> = kpep.into();
-        let db = create_kpep_db(&kpc, &kpep)?;
+        let raw_db = create_kpep_db(&kpc, &kpep)?;
+        let db = Arc::new(OwnedKpepDb {
+            kpep: Arc::clone(&kpep),
+            raw: raw_db,
+        });
 
         Ok(KPerfContext {
             kpc,
@@ -519,15 +546,6 @@ fn create_kpep_db(
     }
 
     Err(Error::CounterCreationFail)
-}
-
-impl Drop for KPerfContext {
-    fn drop(&mut self) {
-        if Arc::strong_count(&self.kpep) == 1 && !self.db.is_null() {
-            unsafe { self.kpep.kpep_db_free(self.db) };
-            self.db = ptr::null_mut();
-        }
-    }
 }
 
 impl KPerfCountingDriver {
@@ -1381,7 +1399,7 @@ fn build_single_kpc_program(
     period: u64,
 ) -> Result<Option<KpcProgram>, Error> {
     let mut cfg: *mut KPepConfig = ptr::null_mut();
-    if unsafe { ctx.kpep.kpep_config_create(ctx.db, &mut cfg) } != 0 || cfg.is_null() {
+    if unsafe { ctx.kpep.kpep_config_create(ctx.db.as_ptr(), &mut cfg) } != 0 || cfg.is_null() {
         return Err(Error::CounterCreationFail);
     }
 
@@ -1710,7 +1728,10 @@ fn resolve_event(ctx: &KPerfContext, counter: &Counter) -> Option<*mut KPepEvent
 fn resolve_event_by_name(ctx: &KPerfContext, name: &str) -> Option<*mut KPepEvent> {
     let c_name = CString::new(name).ok()?;
     let mut event: *mut KPepEvent = ptr::null_mut();
-    let rc = unsafe { ctx.kpep.kpep_db_event(ctx.db, c_name.as_ptr(), &mut event) };
+    let rc = unsafe {
+        ctx.kpep
+            .kpep_db_event(ctx.db.as_ptr(), c_name.as_ptr(), &mut event)
+    };
     (rc == 0 && !event.is_null()).then_some(event)
 }
 
@@ -2297,11 +2318,11 @@ pub fn list_supported_counters() -> Vec<Counter> {
 
     if let Ok(ctx) = KPerfContext::new() {
         let mut count = 0_usize;
-        if unsafe { ctx.kpep.kpep_db_events_count(ctx.db, &mut count) } == 0 && count > 0 {
+        if unsafe { ctx.kpep.kpep_db_events_count(ctx.db.as_ptr(), &mut count) } == 0 && count > 0 {
             let mut events = vec![ptr::null_mut(); count];
             if unsafe {
                 ctx.kpep.kpep_db_events(
-                    ctx.db,
+                    ctx.db.as_ptr(),
                     events.as_mut_ptr(),
                     count * size_of::<*mut KPepEvent>(),
                 )

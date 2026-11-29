@@ -38,6 +38,8 @@ static bool debug_unclassified;
 static bool debug_classify;
 static bool memory_profile;
 static file_t progress_file = INVALID_FILE;
+static volatile int progress_stop;
+static volatile int progress_running;
 
 static int tls_index = -1;
 static uint thread_counter;
@@ -408,7 +410,7 @@ static void
 progress_thread(void *arg)
 {
     rc_session_t *progress_session = (rc_session_t *)arg;
-    for (;;) {
+    while (dr_atomic_load32(&progress_stop) == 0) {
         uint64_t instructions = rc_instruction_count(progress_session);
 #ifdef X86
         /* Roofline mode uses inline aggregate counters, while memory mode
@@ -433,9 +435,13 @@ progress_thread(void *arg)
             instructions = aggregate;
         }
 #endif
+        if (dr_atomic_load32(&progress_stop) != 0)
+            break;
         dr_fprintf(progress_file, "%llu\n", instructions);
-        dr_sleep(100);
+        for (int i = 0; i < 10 && dr_atomic_load32(&progress_stop) == 0; i++)
+            dr_sleep(10);
     }
+    dr_atomic_store32(&progress_running, 0);
 }
 
 static void
@@ -449,13 +455,21 @@ static void
 event_fork_init(void *drcontext)
 {
     /* Artifacts describe the root process only, matching the QEMU plugin's
-     * child_process_seen semantics. */
+     * child_process_seen semantics. Client threads do not survive fork(). */
     in_child = true;
+    dr_atomic_store32(&progress_stop, 1);
+    dr_atomic_store32(&progress_running, 0);
 }
 
 static void
 event_exit(void)
 {
+    /* Stop and wait for progress_thread before finalizing session, closing
+     * progress_file, freeing bb_list, or destroying bb_list_lock. */
+    dr_atomic_store32(&progress_stop, 1);
+    while (dr_atomic_load32(&progress_running) != 0)
+        dr_sleep(5);
+
     /* Thread exit events (including drx_buf's final flush of each thread's
      * partial buffer via flush_records) have already run by now. */
     if (record_buf != NULL) {
@@ -579,7 +593,10 @@ dr_client_main(client_id_t id, int argc, const char *argv[])
             progress, DR_FILE_WRITE_OVERWRITE | DR_FILE_CLOSE_ON_FORK);
         if (progress_file != INVALID_FILE) {
             dr_fprintf(progress_file, "0\n");
+            dr_atomic_store32(&progress_stop, 0);
+            dr_atomic_store32(&progress_running, 1);
             if (!dr_create_client_thread(progress_thread, session)) {
+                dr_atomic_store32(&progress_running, 0);
                 dr_close_file(progress_file);
                 progress_file = INVALID_FILE;
             }

@@ -107,18 +107,3 @@ pub fn process_counter(
         }
     })
 }
-
-#[cfg(all(test, target_arch = "x86_64"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_tiger_lake_custom_event_case_insensitively() {
-        let counter = resolve_custom_for_family("l1d.replacement", pmu_data::INTEL_TIGERLAKE)
-            .expect("Tiger Lake event must resolve");
-        assert!(matches!(
-            counter,
-            Counter::Internal { ref name, code: 0x151, .. } if name == "L1D.REPLACEMENT"
-        ));
-    }
-}

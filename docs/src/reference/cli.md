@@ -93,7 +93,7 @@ mperf record -s snapshot -o DIR -p PID [--duration D]
 | `-p`, `--pid` | process id | none | Attach to a running process tree. Only `snapshot` supports it. `mem` rejects it. |
 | `--allocations` | `off`, `metadata`, `sampled`, `full` | `metadata` for `mem`, `off` otherwise | Root-process libc lifetimes, with optional stack attribution. See [Allocation lifetimes](../guide/allocations.md). |
 | `--duration` | `250ms`, `10s`, `2m`, `1h`, or bare seconds | run to exit | Stop a snapshot after this long. Other scenarios ignore it. |
-| `--roofline-backend` | `auto`, `compiler`, `qemu`, `dynamorio` | `auto` | Accounting method for `roofline` and `mem`. |
+| `--roofline-backend` | `auto`, `qemu`, `dynamorio` | `auto` | Accounting method for `roofline` and `mem`. |
 | `--qemu` | path | auto | QEMU user-mode binary. Otherwise `MPERF_QEMU`, then the bundle next to `mperf`, then `PATH`. |
 | `--qemu-plugin` | path | auto | The miniperf QEMU plugin shared library. |
 | `--qemu-arg` | string, repeatable | none | Extra argument passed to QEMU before the guest executable. May start with a hyphen. |
@@ -112,7 +112,6 @@ Caused by:
 The backend options are validated before anything runs:
 
 - `--roofline-backend` and the QEMU and DynamoRIO options are valid only with `roofline` or `mem`.
-- The QEMU and DynamoRIO options cannot be combined with `--roofline-backend compiler`.
 - `--dynamorio` and `--dynamorio-client` cannot be combined with `--roofline-backend qemu`.
 - `--qemu`, `--qemu-plugin`, and `--qemu-arg` cannot be combined with `--roofline-backend dynamorio`.
 

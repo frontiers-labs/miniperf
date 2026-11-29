@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use perf_event_open_sys::bindings::perf_event_attr;
+use pmu_data::perf_math::{parse_sysfs_format, scatter_bits};
 
 const ROOT: &str = "/sys/bus/event_source/devices";
 
@@ -54,16 +54,14 @@ pub fn event_attr(pmu: &Path, event: &str) -> Option<perf_event_attr> {
     for term in alias.trim().split(',').filter(|term| !term.is_empty()) {
         let (name, value) = term.split_once('=').unwrap_or((term, "1"));
         let value = parse_number(value.trim())?;
-        let (register, low, high) = parse_format(pmu, name.trim())?;
-        let field = value << low;
-        let mask = field_mask(low, high);
+        let (register, bits) = parse_format(pmu, name.trim())?;
         let slot = match register {
             0 => &mut attr.config,
             1 => &mut attr.config1,
             2 => &mut attr.config2,
             _ => return None,
         };
-        *slot = (*slot & !mask) | (field & mask);
+        *slot = scatter_bits(*slot, &bits, value);
     }
 
     Some(attr)
@@ -78,51 +76,23 @@ pub fn alias_has_term(pmu: &Path, event: &str, term: &str) -> bool {
 
 /// Overwrite one `format/` field of an already encoded event.
 pub fn set_format_field(attr: &mut perf_event_attr, pmu: &Path, name: &str, value: u64) {
-    let Some((register, low, high)) = parse_format(pmu, name) else {
+    let Some((register, bits)) = parse_format(pmu, name) else {
         return;
     };
-    let mask = field_mask(low, high);
     let slot = match register {
         0 => &mut attr.config,
         1 => &mut attr.config1,
         2 => &mut attr.config2,
         _ => return,
     };
-    *slot = (*slot & !mask) | ((value << low) & mask);
+    *slot = scatter_bits(*slot, &bits, value);
 }
 
-fn field_mask(low: u32, high: u32) -> u64 {
-    if high >= 63 {
-        u64::MAX << low
-    } else {
-        ((1_u64 << (high - low + 1)) - 1) << low
-    }
-}
-
-/// Parse `format/<name>`, e.g. `config:0-7` or `config1:16`, into
-/// `(register index, low bit, high bit)`.
-fn parse_format(pmu: &Path, name: &str) -> Option<(u8, u32, u32)> {
+/// Parse `format/<name>`, e.g. `config:0-7,32-35` or `config1:16`, into
+/// `(register index, ordered bit positions)`.
+fn parse_format(pmu: &Path, name: &str) -> Option<(u8, Vec<u32>)> {
     let spec = std::fs::read_to_string(pmu.join("format").join(name)).ok()?;
-    parse_format_spec(spec.trim())
-}
-
-fn parse_format_spec(spec: &str) -> Option<(u8, u32, u32)> {
-    let (register, bits) = spec.split_once(':')?;
-    let register = match register {
-        "config" => 0,
-        "config1" => 1,
-        "config2" => 2,
-        _ => return None,
-    };
-    let positions = bits
-        .split(',')
-        .filter_map(|part| match part.split_once('-') {
-            Some((low, high)) => Some(low.parse::<u32>().ok()?..=high.parse::<u32>().ok()?),
-            None => part.parse::<u32>().ok().map(|bit| bit..=bit),
-        })
-        .flatten()
-        .collect::<BTreeSet<_>>();
-    Some((register, *positions.first()?, *positions.last()?))
+    parse_sysfs_format(spec.trim())
 }
 
 fn parse_number(value: &str) -> Option<u64> {

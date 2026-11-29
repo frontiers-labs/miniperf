@@ -6,7 +6,7 @@ use std::ffi::CString;
 pub struct Process {
     pid: i32,
     #[cfg(not(target_os = "macos"))]
-    write_fd: i32,
+    write_fd: Cell<Option<libc::c_int>>,
     /// Set once the child has been observed to exit (via `wait`). Until the
     /// process is reaped it lingers as a zombie, which keeps its accounting
     /// (e.g. `proc_pid_rusage` cycles/instructions) queryable by a counting
@@ -103,6 +103,47 @@ impl Process {
 
     #[cfg(not(target_os = "macos"))]
     fn new_fork_gated(args: &[String], env: &[(String, String)]) -> Result<Self, std::io::Error> {
+        if args.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "process command is empty",
+            ));
+        }
+
+        // Prepare all CStrings and pointer arrays in the parent before fork() so
+        // the child executes only async-signal-safe operations and never allocates,
+        // panics, or returns Err into parent code.
+        let prog = CString::new(args[0].as_str())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let c_args: Vec<CString> = args
+            .iter()
+            .map(|arg| {
+                CString::new(arg.as_str())
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut c_arg_ptrs: Vec<*const libc::c_char> =
+            c_args.iter().map(|arg| arg.as_ptr()).collect();
+        c_arg_ptrs.push(std::ptr::null());
+
+        let c_env: Vec<CString> = std::env::vars()
+            .filter(|(key, _)| {
+                key != "MPERF_PROFILE_ROOT_PID"
+                    && !env.iter().any(|(override_key, _)| override_key == key)
+            })
+            .chain(env.iter().cloned())
+            .map(|(key, val)| {
+                CString::new(format!("{key}={val}"))
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut c_env_ptrs: Vec<*const libc::c_char> = Vec::with_capacity(c_env.len() + 2);
+        c_env_ptrs.extend(c_env.iter().map(|entry| entry.as_ptr()));
+        // Reserve two trailing slots: MPERF_PROFILE_ROOT_PID=<child_pid> and NULL.
+        let root_pid_slot = c_env_ptrs.len();
+        c_env_ptrs.push(std::ptr::null());
+        c_env_ptrs.push(std::ptr::null());
+
         let mut pipe_fds: [libc::c_int; 2] = [-1; 2];
         if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } == -1 {
             return Err(std::io::Error::last_os_error());
@@ -110,53 +151,88 @@ impl Process {
 
         let child_pid = unsafe { libc::fork() };
         if child_pid == -1 {
-            panic!()
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(pipe_fds[0]);
+                libc::close(pipe_fds[1]);
+            }
+            return Err(err);
         }
 
         if child_pid == 0 {
-            let prog = CString::new(args[0].clone())?;
-            let c_args: Vec<CString> = args
-                .iter()
-                .map(|arg| CString::new(arg.as_str()).unwrap())
-                .collect();
-            let mut c_arg_ptrs: Vec<*const libc::c_char> =
-                c_args.iter().map(|arg| arg.as_ptr()).collect();
-            c_arg_ptrs.push(std::ptr::null());
+            unsafe {
+                libc::close(pipe_fds[1]);
+            }
 
-            let mut c_env: Vec<CString> = std::env::vars()
-                .filter(|(key, _)| !env.iter().any(|(override_key, _)| override_key == key))
-                .chain(env.iter().cloned())
-                .map(|(key, val)| CString::new(format!("{}={}", key, val)).unwrap())
-                .collect();
-            c_env.push(
-                CString::new(format!("MPERF_PROFILE_ROOT_PID={}", unsafe {
-                    libc::getpid()
-                }))
-                .unwrap(),
-            );
-            let mut c_env_ptrs: Vec<*const libc::c_char> =
-                c_env.iter().map(|env| env.as_ptr()).collect();
-            c_env_ptrs.push(std::ptr::null());
+            // Format MPERF_PROFILE_ROOT_PID=<getpid()> into a fixed stack buffer
+            // with zero heap allocation.
+            let mut root_pid_buf = [0u8; 48];
+            let prefix = b"MPERF_PROFILE_ROOT_PID=";
+            root_pid_buf[..prefix.len()].copy_from_slice(prefix);
+            let mut pos = prefix.len();
+            let pid_val = unsafe { libc::getpid() };
+            let mut digits = [0u8; 16];
+            let mut dlen = 0usize;
+            let mut n = u64::from(pid_val.max(0) as u32);
+            if n == 0 {
+                digits[0] = b'0';
+                dlen = 1;
+            } else {
+                while n > 0 {
+                    digits[dlen] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    dlen += 1;
+                }
+            }
+            while dlen > 0 {
+                dlen -= 1;
+                root_pid_buf[pos] = digits[dlen];
+                pos += 1;
+            }
+            root_pid_buf[pos] = 0;
+            c_env_ptrs[root_pid_slot] = root_pid_buf.as_ptr().cast::<libc::c_char>();
 
-            // Wait for parent signal
+            // Wait for parent signal; exit immediately if parent closes the pipe
+            // without releasing us (e.g. setup failed or Process was dropped).
             let mut buf = [0u8; 1];
-            unsafe { libc::read(pipe_fds[0], buf.as_mut_ptr() as *mut libc::c_void, 1) };
+            loop {
+                let n =
+                    unsafe { libc::read(pipe_fds[0], buf.as_mut_ptr().cast::<libc::c_void>(), 1) };
+                if n > 0 {
+                    break;
+                }
+                if n == 0 {
+                    unsafe {
+                        libc::close(pipe_fds[0]);
+                        libc::_exit(127);
+                    }
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINTR) {
+                    unsafe {
+                        libc::close(pipe_fds[0]);
+                        libc::_exit(127);
+                    }
+                }
+            }
             unsafe { libc::close(pipe_fds[0]) };
 
             unsafe {
-                if libc::execve(prog.as_ptr(), c_arg_ptrs.as_ptr(), c_env_ptrs.as_ptr()) == -1 {
-                    // If we get here, exec failed
-                    let err = std::io::Error::last_os_error();
-                    eprintln!("execve failed: {err}");
-                    libc::_exit(1);
-                }
+                libc::execve(prog.as_ptr(), c_arg_ptrs.as_ptr(), c_env_ptrs.as_ptr());
+                let msg = b"execve failed\n";
+                let _ = libc::write(
+                    libc::STDERR_FILENO,
+                    msg.as_ptr().cast::<libc::c_void>(),
+                    msg.len(),
+                );
+                libc::_exit(127);
             }
         }
 
         unsafe { libc::close(pipe_fds[0]) };
         Ok(Process {
             pid: child_pid,
-            write_fd: pipe_fds[1],
+            write_fd: Cell::new(Some(pipe_fds[1])),
             exited: Cell::new(false),
             reaped: Cell::new(false),
             exit_code: Cell::new(None),
@@ -176,9 +252,11 @@ impl Process {
         }
 
         #[cfg(not(target_os = "macos"))]
-        unsafe {
-            libc::write(self.write_fd, &[1u8] as *const u8 as *const libc::c_void, 1);
-            libc::close(self.write_fd);
+        if let Some(fd) = self.write_fd.take() {
+            unsafe {
+                let _ = libc::write(fd, [1u8].as_ptr().cast::<libc::c_void>(), 1);
+                libc::close(fd);
+            }
         }
     }
 
@@ -251,6 +329,12 @@ impl Process {
 
     /// Reap the child if it has exited, releasing the zombie. Idempotent.
     fn reap(&self) {
+        #[cfg(not(target_os = "macos"))]
+        if let Some(fd) = self.write_fd.take() {
+            unsafe {
+                libc::close(fd);
+            }
+        }
         if self.reaped.get() {
             return;
         }

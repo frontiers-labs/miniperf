@@ -269,7 +269,7 @@ impl Error {
         Self::perf_event_open_with(counter, cpu, source, paranoid)
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(target_os = "linux")]
     fn perf_event_open_with(
         counter: &Counter,
         cpu: Option<i32>,
@@ -312,7 +312,7 @@ impl Error {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn perf_error_hint(errno: i32, paranoid: Option<i32>) -> String {
     match errno {
         libc::EACCES | libc::EPERM => {

@@ -38,10 +38,8 @@ pub struct ImageInfo {
     pub entry: u64,
 }
 
-pub fn write_counts(path: &Path, counters: &CounterSnapshot) {
-    let Ok(mut file) = File::create(path) else {
-        return;
-    };
+pub fn write_counts(path: &Path, counters: &CounterSnapshot) -> std::io::Result<()> {
+    let mut file = File::create(path)?;
     let values = [
         ("scalar_int_ops", counters.scalar_int_ops),
         ("scalar_float_ops", counters.scalar_float_ops),
@@ -61,13 +59,14 @@ pub fn write_counts(path: &Path, counters: &CounterSnapshot) {
         ("instructions", counters.instructions),
     ];
     for (name, value) in values {
-        let _ = writeln!(file, "{name}={value}");
+        writeln!(file, "{name}={value}")?;
     }
-    let _ = writeln!(
+    writeln!(
         file,
         "child_process_seen={}",
         u64::from(counters.child_process_seen)
-    );
+    )?;
+    Ok(())
 }
 
 pub fn write_cfg(
@@ -75,33 +74,31 @@ pub fn write_cfg(
     cache: Option<CacheDescription>,
     image: Option<ImageInfo>,
     cfg: &DynamicCfg,
-) {
-    let Ok(mut file) = File::create(path) else {
-        return;
-    };
-    let _ = writeln!(file, "miniperf-qemu-cfg=5");
+) -> std::io::Result<()> {
+    let mut file = File::create(path)?;
+    writeln!(file, "miniperf-qemu-cfg=5")?;
     if let Some(cache) = cache {
-        let _ = writeln!(
+        writeln!(
             file,
             "cache {} {} {} write-back-write-allocate",
             cache.line_size, cache.capacity, cache.associativity
-        );
+        )?;
     }
     if let Some(image) = image {
-        let _ = writeln!(
+        writeln!(
             file,
             "image {:#x} {:#x} {:#x}",
             image.start, image.end, image.entry
-        );
+        )?;
     }
     for entry in &cfg.entries {
-        let _ = writeln!(file, "entry {entry:#x}");
+        writeln!(file, "entry {entry:#x}")?;
     }
     for (&(from, to), &executions) in &cfg.edges {
-        let _ = writeln!(file, "edge {from:#x} {to:#x} {executions}");
+        writeln!(file, "edge {from:#x} {to:#x} {executions}")?;
     }
     for (&address, counts) in &cfg.blocks {
-        let _ = writeln!(
+        writeln!(
             file,
             "block {address:#x} {:#x} {} {} {} {} {} {} {} {} {} {} {} {}",
             counts.end_vaddr,
@@ -117,15 +114,15 @@ pub fn write_cfg(
             counts.arch_bytes_load,
             counts.arch_bytes_store,
             counts.unclassified,
-        );
+        )?;
         for &(thread, executions) in &counts.threads {
-            let _ = writeln!(file, "tblock {address:#x} {thread} {executions}");
+            writeln!(file, "tblock {address:#x} {thread} {executions}")?;
         }
     }
+    Ok(())
 }
 
-pub fn write_memory(path: &Path, artifact: &MemoryArtifact) {
-    if let Ok(file) = File::create(path) {
-        let _ = serde_json::to_writer(file, artifact);
-    }
+pub fn write_memory(path: &Path, artifact: &MemoryArtifact) -> std::io::Result<()> {
+    let file = File::create(path)?;
+    serde_json::to_writer(file, artifact).map_err(std::io::Error::other)
 }

@@ -24,13 +24,11 @@ Variables `mperf record` sets for the profiled process. Applications and shims r
 | `MPERF_PROFILE_ROOT_PID` | PID of the profiled root process. The libc shim scopes allocation capture to that root process. |
 | `MPERF_ALLOCATION_CHANNEL` | Root allocation IPC channel owned by AllocationSource. |
 | `MPERF_ALLOCATION_STACK_EVERY` | Stack attribution interval. `0` means metadata only. Lifetimes are always observed. |
-| `MPERF_COLLECTOR_ROOFLINE_INSTRUMENTED` | `1` on the instrumented Roofline run. |
 
 Standard variables that change behavior:
 
 | Variable | Effect |
 |---|---|
 | `LD_PRELOAD` | `mperf` prepends its shims and keeps your entries. |
-| `LD_LIBRARY_PATH` | `mperf` prepends its own library directory for the compiler Roofline backend. |
 | `OMP_TOOL_LIBRARIES`, `INTEL_LIBITTNOTIFY64`, `CUDA_INJECTION64_PATH` | Set by `mperf record` to the OpenMP, ITT, and CUDA shims. |
 | `RAYON_NUM_THREADS`, `OMP_NUM_THREADS` | Thread counts for Roofline calibration and the workload. Set both when you compare against a ceiling. |
