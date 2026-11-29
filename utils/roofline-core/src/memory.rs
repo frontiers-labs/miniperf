@@ -21,7 +21,8 @@ impl LineFootprint {
         }
         let first_word = (start / 64) as usize;
         let last_word = ((end - 1) / 64) as usize;
-        for word in first_word..=last_word {
+        for (offset_idx, slot) in self.bytes[first_word..=last_word].iter_mut().enumerate() {
+            let word = first_word + offset_idx;
             let word_start = (word as u64).saturating_mul(64);
             let first_bit = start.saturating_sub(word_start).min(64) as u32;
             let last_bit = end.saturating_sub(word_start).min(64) as u32;
@@ -35,7 +36,7 @@ impl LineFootprint {
             } else {
                 (1_u64 << first_bit) - 1
             };
-            self.bytes[word] |= below_last & !below_first;
+            *slot |= below_last & !below_first;
         }
     }
 
