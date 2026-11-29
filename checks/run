@@ -4,6 +4,7 @@
 #   checks/run            every package check that applies
 #   checks/run lint       source checks
 #   checks/run gui        viewer checks over MPERF_RECORDINGS
+#   checks/run verify     formal verification checks (Kani + TLA+)
 #   checks/run NAME ...   named checks, wherever they live
 #
 # Exit 3 from a check means "does not apply here" and is not a failure. Only
@@ -24,7 +25,7 @@ read_lines() {
 }
 
 resolve() {
-    for candidate in "${checks_root}/$1" "${checks_root}/lint/$1" "${checks_root}/gui/$1"; do
+    for candidate in "${checks_root}/$1" "${checks_root}/lint/$1" "${checks_root}/gui/$1" "${checks_root}/verify/$1"; do
         [[ -x "${candidate}" ]] && { printf '%s' "${candidate}"; return 0; }
     done
     return 1
@@ -34,7 +35,7 @@ selected=()
 # shellcheck disable=SC2034  # filled by read_lines through eval
 case "${1:-}" in
     ""|all)  read_lines selected < <(find "${checks_root}" -maxdepth 1 -type f -perm -u+x ! -name run | sort) ;;
-    lint|gui) read_lines selected < <(find "${checks_root}/$1" -maxdepth 1 -type f -perm -u+x | sort) ;;
+    lint|gui|verify) read_lines selected < <(find "${checks_root}/$1" -maxdepth 1 -type f -perm -u+x | sort) ;;
     *)       for name in "$@"; do
                  path="$(resolve "${name}")" || { echo "unknown check: ${name}" >&2; exit 2; }
                  selected+=("${path}")
@@ -43,7 +44,7 @@ esac
 
 # Reported once, before anything runs, so a placement without counters is
 # visible in the log and in the job summary rather than inferred from skips.
-if [[ "$(uname -s)" == Linux && "${1:-}" != lint ]]; then
+if [[ "$(uname -s)" == Linux && "${1:-}" != lint && "${1:-}" != verify ]]; then
     pmu=absent
     if cc -O2 -o "${CHECK_WORK}/bin/pmu_oracle" "${checks_root}/fixtures/pmu_oracle.c" 2>/dev/null \
        && "${CHECK_WORK}/bin/pmu_oracle"; then

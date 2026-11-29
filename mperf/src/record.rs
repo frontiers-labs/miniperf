@@ -263,9 +263,7 @@ fn snapshot(
         name: "snapshot",
         pmu: crate::source::pmu_sampling_source(Scenario::Snapshot),
         optional: vec![
-            Box::new(libprof::InternalEventsSource {
-                roofline_instrumented: false,
-            }),
+            Box::new(libprof::InternalEventsSource),
             Box::new(libprof::HostTelemetrySource::default()),
             Box::new(libprof::ProcfsSource::default()),
             Box::new(libprof::BpfSource::default()),
@@ -482,9 +480,7 @@ fn topdown(
         name: "tma",
         pmu: crate::source::pmu_sampling_source(Scenario::TMA),
         optional: vec![
-            Box::new(libprof::InternalEventsSource {
-                roofline_instrumented: false,
-            }),
+            Box::new(libprof::InternalEventsSource),
             Box::new(libprof::PreciseMemorySource::default()),
             Box::new(libprof::HostTelemetrySource::default()),
         ],

@@ -45,9 +45,6 @@ hashbrown = "0.15.2"
 criterion = { version = "0.5.1", optional = true, default-features = false }
 symbolize = { package = "miniperf-symbolize", path = "../symbolize", version = "0.2.0", optional = true }
 
-[dev-dependencies]
-insta = "1.42.2"
-
 [target.'cfg(any(target_arch = "aarch64", target_arch = "riscv64"))'.dependencies]
 proc_getter = "0.0.3"
 

@@ -282,18 +282,34 @@ impl CountingDriver for PerfCountingDriver {
             if result == -1 {
                 return Err(std::io::Error::last_os_error());
             }
+            let bytes_read = result as usize;
+            let header_size = std::mem::size_of::<ReadFormat>();
+            let value_size = std::mem::size_of::<EventValue>();
+            if bytes_read < header_size + value_size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short read from perf counter fd",
+                ));
+            }
 
-            let header = unsafe { &*(buffer.as_ptr() as *const ReadFormat) };
-
-            let values = unsafe {
-                std::slice::from_raw_parts(
-                    buffer.as_ptr().add(std::mem::size_of::<ReadFormat>()) as *const EventValue,
-                    header.nr as usize,
-                )
-            };
+            let header = unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const ReadFormat) };
+            let values_range = pmu_data::perf_math::sample_values_range(
+                bytes_read,
+                header_size,
+                header.nr,
+                value_size,
+            );
+            if header.nr < 1 || values_range.is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid perf counter read_format payload",
+                ));
+            }
 
             // For now it is guaranteed there's exactly 1 event
-            let value = &values[0];
+            let value = unsafe {
+                std::ptr::read_unaligned(buffer.as_ptr().add(header_size) as *const EventValue)
+            };
 
             let scaling_factor = if header.time_running > 0 {
                 (header.time_enabled as f64) / (header.time_running as f64)

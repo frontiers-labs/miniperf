@@ -5,3 +5,6 @@ edition = "2021"
 
 [dependencies]
 libc = "0.2.169"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

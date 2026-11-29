@@ -332,18 +332,32 @@ impl SpeStream {
     fn drain(&mut self, lost_samples: &AtomicU64, bytes_drained: &AtomicU64) {
         let metadata = self.base as *mut perf_event_mmap_page;
         unsafe {
-            let head_atomic = AtomicU64::from_ptr(&mut (*metadata).aux_head as *mut u64);
-            let tail_atomic = AtomicU64::from_ptr(&mut (*metadata).aux_tail as *mut u64);
+            let head_atomic = AtomicU64::from_ptr(std::ptr::addr_of_mut!((*metadata).aux_head));
+            let tail_atomic = AtomicU64::from_ptr(std::ptr::addr_of_mut!((*metadata).aux_tail));
             let head = head_atomic.load(Ordering::Acquire);
             let tail = tail_atomic.load(Ordering::Relaxed);
-            if head > tail {
-                let length = (head - tail) as usize;
+            if head > tail && self.aux_len > 0 {
+                let available = head - tail;
+                let length = (available.min(self.aux_len as u64)) as usize;
+                let read_start = head - length as u64;
+                if available > self.aux_len as u64 {
+                    // Kernel wrapped past tail; drop stale carry and resync.
+                    self.carry.clear();
+                    self.carry_offset = read_start;
+                    lost_samples.fetch_add(1, Ordering::Relaxed);
+                } else if self.carry.len().saturating_add(length) > self.aux_len {
+                    let excess = self.carry.len().saturating_add(length) - self.aux_len;
+                    let drop_len = excess.min(self.carry.len());
+                    self.carry.drain(..drop_len);
+                    self.carry_offset = self.carry_offset.wrapping_add(drop_len as u64);
+                    lost_samples.fetch_add(1, Ordering::Relaxed);
+                }
                 bytes_drained.fetch_add(length as u64, Ordering::Relaxed);
                 let start = self.carry.len();
                 self.carry.resize(start + length, 0);
                 let mut copied = 0usize;
                 while copied < length {
-                    let ring_pos = ((tail + copied as u64) % self.aux_len as u64) as usize;
+                    let ring_pos = ((read_start + copied as u64) % self.aux_len as u64) as usize;
                     let chunk = (length - copied).min(self.aux_len - ring_pos);
                     std::ptr::copy_nonoverlapping(
                         self.aux.add(ring_pos),
@@ -362,12 +376,12 @@ impl SpeStream {
     /// and release it so the kernel never sees it as full.
     unsafe fn consume_data_ring(&mut self, lost_samples: &AtomicU64) {
         let metadata = self.base as *mut perf_event_mmap_page;
-        let head_atomic = AtomicU64::from_ptr(&mut (*metadata).data_head as *mut u64);
-        let tail_atomic = AtomicU64::from_ptr(&mut (*metadata).data_tail as *mut u64);
+        let head_atomic = AtomicU64::from_ptr(std::ptr::addr_of_mut!((*metadata).data_head));
+        let tail_atomic = AtomicU64::from_ptr(std::ptr::addr_of_mut!((*metadata).data_tail));
         let head = head_atomic.load(Ordering::Acquire);
         let mut tail = tail_atomic.load(Ordering::Relaxed);
-        let data_offset = (*metadata).data_offset as usize;
-        let data_size = (*metadata).data_size as usize;
+        let data_offset = std::ptr::addr_of!((*metadata).data_offset).read() as usize;
+        let data_size = std::ptr::addr_of!((*metadata).data_size).read() as usize;
         let base = (self.base as *const u8).add(data_offset);
         while tail + std::mem::size_of::<perf_event_header>() as u64 <= head {
             let at = |offset: u64, len: usize| -> Vec<u8> {

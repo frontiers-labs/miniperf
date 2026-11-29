@@ -5,13 +5,11 @@
 mod api;
 mod buffer;
 mod control;
-mod legacy;
 mod session;
 mod stack;
 
 pub use api::*;
 pub use control::{CollectorStats, ControlClient, ControlCommand};
-pub use legacy::*;
 pub use session::{Collector, EventRecord, HandleData, TraceKind, collector, shutdown};
 
 /// Environment variable naming the session directory. Unset means every

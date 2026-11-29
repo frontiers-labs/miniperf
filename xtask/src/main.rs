@@ -1,4 +1,4 @@
-//! `cargo xtask check [all|lint|gui|NAME]` runs locally what CI runs.
+//! `cargo xtask check [all|lint|gui|verify|NAME]` runs locally what CI runs.
 //!
 //! There is no logic here beyond finding the repository and forwarding to
 //! `checks/run`: which checks apply to a host is decided by the checks
@@ -11,7 +11,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) != Some("check") {
         eprintln!(
-            "usage: cargo xtask check [all|lint|gui|NAME] [--package DIR] [--recordings DIR]"
+            "usage: cargo xtask check [all|lint|gui|verify|NAME] [--package DIR] [--recordings DIR]"
         );
         std::process::exit(2);
     }

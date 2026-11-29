@@ -2,7 +2,7 @@
 //! the optional stack policy samples attribution only. Collector-owned and
 //! fork-child calls pass through without entering inherited collector locks.
 
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
@@ -138,21 +138,98 @@ fn pthread_id_value(thread: libc::pthread_t) -> u64 {
 /// Bump arena serving allocations made while `dlsym` itself is resolving the
 /// real allocator (glibc's dlsym may calloc). Never freed.
 const ARENA_BYTES: usize = 64 * 1024;
-static ARENA: [u8; ARENA_BYTES] = [0; ARENA_BYTES];
+const ARENA_MIN_ALIGN: usize = 16;
+
+#[repr(align(16))]
+struct ArenaStorage(UnsafeCell<[u8; ARENA_BYTES]>);
+
+// SAFETY: Concurrent callers obtain disjoint sub-ranges via atomic CAS on
+// `ARENA_OFFSET`, and allocated bytes are never reclaimed.
+unsafe impl Sync for ArenaStorage {}
+
+static ARENA: ArenaStorage = ArenaStorage(UnsafeCell::new([0; ARENA_BYTES]));
 static ARENA_OFFSET: AtomicUsize = AtomicUsize::new(0);
 
-fn arena_alloc(size: usize) -> *mut c_void {
-    let size = (size.max(1) + 15) & !15;
-    let offset = ARENA_OFFSET.fetch_add(size, Ordering::Relaxed);
-    if offset + size > ARENA_BYTES {
-        return std::ptr::null_mut();
+/// Computes `(start_offset, next_offset)` within `capacity` for a bump
+/// allocation starting at `cur` inside an arena at `base`.
+fn plan_arena_alloc(
+    base: usize,
+    cur: usize,
+    capacity: usize,
+    alignment: usize,
+    size: usize,
+) -> Option<(usize, usize)> {
+    if !alignment.is_power_of_two() || cur > capacity {
+        return None;
     }
-    ARENA.as_ptr().wrapping_add(offset) as *mut c_void
+    let align = alignment.max(ARENA_MIN_ALIGN);
+    let alloc_size = size.max(1);
+    let cur_addr = base.checked_add(cur)?;
+    let rem = cur_addr & (align - 1);
+    let pad = if rem == 0 { 0 } else { align - rem };
+    let start = cur.checked_add(pad)?;
+    let end = start.checked_add(alloc_size)?;
+    if end > capacity {
+        return None;
+    }
+    let next = end
+        .checked_add(ARENA_MIN_ALIGN - 1)
+        .map(|v| (v & !(ARENA_MIN_ALIGN - 1)).min(capacity))
+        .unwrap_or(capacity);
+    Some((start, next))
+}
+
+fn arena_alloc_aligned(alignment: usize, size: usize) -> *mut c_void {
+    let base = ARENA.0.get() as usize;
+    loop {
+        let cur = ARENA_OFFSET.load(Ordering::Relaxed);
+        let Some((start, next)) = plan_arena_alloc(base, cur, ARENA_BYTES, alignment, size) else {
+            return std::ptr::null_mut();
+        };
+        if ARENA_OFFSET
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            // SAFETY: `start..start+size.max(1)` is uniquely claimed within `ARENA`.
+            return unsafe { ARENA.0.get().cast::<u8>().add(start).cast::<c_void>() };
+        }
+    }
+}
+
+fn arena_alloc(size: usize) -> *mut c_void {
+    arena_alloc_aligned(ARENA_MIN_ALIGN, size)
+}
+
+fn is_arena_addr(base: usize, capacity: usize, addr: usize) -> bool {
+    addr >= base && addr - base < capacity
 }
 
 fn is_arena(ptr: *mut c_void) -> bool {
-    let start = ARENA.as_ptr() as usize;
-    (start..start + ARENA_BYTES).contains(&(ptr as usize))
+    is_arena_addr(ARENA.0.get() as usize, ARENA_BYTES, ptr as usize)
+}
+
+fn arena_available(base: usize, capacity: usize, addr: usize) -> usize {
+    if is_arena_addr(base, capacity, addr) {
+        capacity - (addr - base)
+    } else {
+        0
+    }
+}
+
+fn arena_realloc_copy_len(
+    base: usize,
+    capacity: usize,
+    old_addr: usize,
+    new_addr: usize,
+    new_size: usize,
+) -> usize {
+    let available = arena_available(base, capacity, old_addr);
+    let non_overlapping = if is_arena_addr(base, capacity, new_addr) && new_addr >= old_addr {
+        available.min(new_addr - old_addr)
+    } else {
+        available
+    };
+    new_size.min(non_overlapping)
 }
 
 fn inside() -> bool {
@@ -187,51 +264,72 @@ fn env_lookup(name: &CStr) -> Option<&'static CStr> {
     }
 }
 
+const STATE_UNRESOLVED: i32 = 0;
+const STATE_ACTIVE: i32 = 1;
+const STATE_DISABLED: i32 = -1;
+const STATE_RESOLVING: i32 = 2;
+
+fn resolve_core_once() -> i32 {
+    if env_lookup(c"MPERF_SESSION_DIR").is_none() {
+        return STATE_DISABLED;
+    }
+    let library = env_lookup(c"MPERF_COLLECTOR_LIBRARY").unwrap_or(c"libmperf_collector.so");
+    let core = unsafe { libc::dlopen(library.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+    if core.is_null() {
+        return STATE_DISABLED;
+    }
+    let register = unsafe { libc::dlsym(core, c"mperf_trace_register".as_ptr()) };
+    let emit = unsafe { libc::dlsym(core, c"mperf_trace_emit".as_ptr()) };
+    if register.is_null() || emit.is_null() {
+        return STATE_DISABLED;
+    }
+    CORE_REGISTER.store(register, Ordering::Release);
+    CORE_EMIT.store(emit, Ordering::Release);
+    if env_lookup(c"MPERF_ALLOCATION_CHANNEL").is_some() {
+        let root = env_lookup(c"MPERF_PROFILE_ROOT_PID")
+            .and_then(|s| s.to_str().ok())
+            .and_then(|s| s.parse::<u32>().ok());
+        if root.is_none_or(|root| root == unsafe { libc::getpid() } as u32) {
+            let allocation = unsafe { libc::dlsym(core, c"mperf_trace_allocation".as_ptr()) };
+            ALLOCATION_EMIT.store(allocation, Ordering::Release);
+            let every = env_lookup(c"MPERF_ALLOCATION_STACK_EVERY")
+                .and_then(|s| s.to_str().ok())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(16);
+            STACK_EVERY.store(every, Ordering::Relaxed);
+        }
+    }
+    unsafe {
+        libc::pthread_atfork(None, None, Some(fork_child));
+    }
+    STATE_ACTIVE
+}
+
 fn core_resolve() -> bool {
     match CORE_STATE.load(Ordering::Acquire) {
-        1 => return true,
-        -1 => return false,
-        _ => {}
-    }
-    guarded(|| {
-        if env_lookup(c"MPERF_SESSION_DIR").is_none() {
-            CORE_STATE.store(-1, Ordering::Release);
-            return;
-        }
-        let library = env_lookup(c"MPERF_COLLECTOR_LIBRARY").unwrap_or(c"libmperf_collector.so");
-        let core = unsafe { libc::dlopen(library.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
-        if core.is_null() {
-            CORE_STATE.store(-1, Ordering::Release);
-            return;
-        }
-        let register = unsafe { libc::dlsym(core, c"mperf_trace_register".as_ptr()) };
-        let emit = unsafe { libc::dlsym(core, c"mperf_trace_emit".as_ptr()) };
-        if register.is_null() || emit.is_null() {
-            CORE_STATE.store(-1, Ordering::Release);
-            return;
-        }
-        CORE_REGISTER.store(register, Ordering::Release);
-        CORE_EMIT.store(emit, Ordering::Release);
-        if env_lookup(c"MPERF_ALLOCATION_CHANNEL").is_some() {
-            let root = env_lookup(c"MPERF_PROFILE_ROOT_PID")
-                .and_then(|s| s.to_str().ok())
-                .and_then(|s| s.parse::<u32>().ok());
-            if root.is_none_or(|root| root == unsafe { libc::getpid() } as u32) {
-                let allocation = unsafe { libc::dlsym(core, c"mperf_trace_allocation".as_ptr()) };
-                ALLOCATION_EMIT.store(allocation, Ordering::Release);
-                let every = env_lookup(c"MPERF_ALLOCATION_STACK_EVERY")
-                    .and_then(|s| s.to_str().ok())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(16);
-                STACK_EVERY.store(every, Ordering::Relaxed);
+        STATE_ACTIVE => true,
+        STATE_DISABLED | STATE_RESOLVING => false,
+        _ => {
+            if CORE_STATE
+                .compare_exchange(
+                    STATE_UNRESOLVED,
+                    STATE_RESOLVING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                let state = guarded(resolve_core_once);
+                CORE_STATE.store(state, Ordering::Release);
+                state == STATE_ACTIVE
+            } else {
+                // Another thread is resolving or just finished; never spin across
+                // `dlopen` (which holds the loader lock and can deadlock with a
+                // concurrent `malloc` or `fork`).
+                CORE_STATE.load(Ordering::Acquire) == STATE_ACTIVE
             }
         }
-        unsafe {
-            libc::pthread_atfork(None, None, Some(fork_child));
-        }
-        CORE_STATE.store(1, Ordering::Release);
-    });
-    CORE_STATE.load(Ordering::Acquire) == 1
+    }
 }
 
 fn register_payload(name: &CStr, flags: u32) -> *mut c_void {
@@ -300,15 +398,17 @@ pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
 /// # Safety
 /// The caller must satisfy the platform `calloc` contract.
 pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
+    let Some(total) = count.checked_mul(size) else {
+        return std::ptr::null_mut();
+    };
     static NEXT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     let next = resolve_next(c"calloc", &NEXT);
     if next.is_null() {
-        return arena_alloc(count.saturating_mul(size));
+        return arena_alloc(total);
     }
     let next: unsafe extern "C" fn(usize, usize) -> *mut c_void =
         unsafe { std::mem::transmute(next) };
     let pointer = guarded(|| unsafe { next(count, size) });
-    let total = count.saturating_mul(size);
     if !pointer.is_null() && !inside() {
         allocation_emit(1, 0, 0, pointer as u64, total as u64, false);
     }
@@ -339,13 +439,29 @@ pub unsafe extern "C" fn realloc(pointer: *mut c_void, size: usize) -> *mut c_vo
     static NEXT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     let next = resolve_next(c"realloc", &NEXT);
     if next.is_null() {
-        return arena_alloc(size);
+        let replacement = arena_alloc(size);
+        if !replacement.is_null() && is_arena(pointer) {
+            let copy_len = arena_realloc_copy_len(
+                ARENA.0.get() as usize,
+                ARENA_BYTES,
+                pointer as usize,
+                replacement as usize,
+                size,
+            );
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    pointer as *const u8,
+                    replacement as *mut u8,
+                    copy_len,
+                );
+            }
+        }
+        return replacement;
     }
     if is_arena(pointer) {
         let replacement = unsafe { malloc(size) };
         if !replacement.is_null() {
-            let start = ARENA.as_ptr() as usize;
-            let available = ARENA_BYTES - (pointer as usize - start);
+            let available = arena_available(ARENA.0.get() as usize, ARENA_BYTES, pointer as usize);
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     pointer as *const u8,
@@ -384,7 +500,7 @@ pub unsafe extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_
     static NEXT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     let next = resolve_next(c"aligned_alloc", &NEXT);
     if next.is_null() {
-        return arena_alloc(size);
+        return arena_alloc_aligned(alignment, size);
     }
     let next: unsafe extern "C" fn(usize, usize) -> *mut c_void =
         unsafe { std::mem::transmute(next) };
@@ -572,4 +688,93 @@ unsafe extern "C" fn internal_thread_start(argument: *mut c_void) -> *mut c_void
     let argument = start.argument;
     drop(start);
     unsafe { routine(argument) }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_arena_alloc_bounds_and_alignment() {
+        let base: usize = kani::any();
+        let cur: usize = kani::any();
+        let alignment: usize = kani::any();
+        let size: usize = kani::any();
+
+        // Real static storage lies within address space without wrapping.
+        kani::assume(base.checked_add(ARENA_BYTES).is_some());
+
+        match plan_arena_alloc(base, cur, ARENA_BYTES, alignment, size) {
+            None => {
+                // Any invalid alignment or out-of-bounds offset must fail safely.
+                if alignment.is_power_of_two() && cur <= ARENA_BYTES && size == 0 && cur == 0 {
+                    // For cur=0 and size=0 (alloc_size=1), only alignment > ARENA_BYTES
+                    // or unaligned base + pad >= ARENA_BYTES can fail.
+                    let align = alignment.max(ARENA_MIN_ALIGN);
+                    let rem = base & (align - 1);
+                    let pad = if rem == 0 { 0 } else { align - rem };
+                    assert!(pad >= ARENA_BYTES);
+                }
+            }
+            Some((start, next)) => {
+                assert!(alignment.is_power_of_two());
+                let align = alignment.max(ARENA_MIN_ALIGN);
+                let alloc_size = size.max(1);
+                assert!(start >= cur);
+                assert!(start + alloc_size <= next);
+                assert!(next <= ARENA_BYTES);
+                assert!((base + start) % align == 0);
+                assert!(is_arena_addr(base, ARENA_BYTES, base + start));
+                assert!(arena_available(base, ARENA_BYTES, base + start) >= alloc_size);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_two_arena_allocations_are_disjoint() {
+        let base: usize = kani::any();
+        kani::assume(base.checked_add(ARENA_BYTES).is_some());
+        let align1: usize = kani::any();
+        let size1: usize = kani::any();
+        let align2: usize = kani::any();
+        let size2: usize = kani::any();
+
+        if let Some((start1, next1)) = plan_arena_alloc(base, 0, ARENA_BYTES, align1, size1) {
+            let end1 = start1 + size1.max(1);
+            assert!(end1 <= next1);
+            if let Some((start2, next2)) = plan_arena_alloc(base, next1, ARENA_BYTES, align2, size2)
+            {
+                let end2 = start2 + size2.max(1);
+                assert!(end1 <= start2);
+                assert!(end2 <= next2);
+                assert!(next2 <= ARENA_BYTES);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_is_arena_and_realloc_copy_bounds() {
+        let base: usize = kani::any();
+        kani::assume(base.checked_add(ARENA_BYTES).is_some());
+        let addr: usize = kani::any();
+        let replacement: usize = kani::any();
+        let new_size: usize = kani::any();
+
+        let in_arena = is_arena_addr(base, ARENA_BYTES, addr);
+        assert_eq!(in_arena, addr >= base && addr < base + ARENA_BYTES);
+
+        let avail = arena_available(base, ARENA_BYTES, addr);
+        let copy_len = arena_realloc_copy_len(base, ARENA_BYTES, addr, replacement, new_size);
+        if in_arena {
+            assert!(addr - base + copy_len <= ARENA_BYTES);
+            assert!(copy_len <= new_size);
+            assert!(copy_len <= avail);
+            if is_arena_addr(base, ARENA_BYTES, replacement) && replacement >= addr {
+                assert!(addr + copy_len <= replacement);
+            }
+        } else {
+            assert_eq!(avail, 0);
+            assert_eq!(copy_len, 0);
+        }
+    }
 }

@@ -462,26 +462,12 @@ mod imp {
     }
 
     fn parse_bits(value: &str) -> io::Result<Vec<u32>> {
-        let mut bits = Vec::new();
-        for part in value.split(',') {
-            if let Some((start, end)) = part.split_once('-') {
-                bits.extend(
-                    start.parse::<u32>().map_err(invalid)?.to_owned()
-                        ..=end.parse::<u32>().map_err(invalid)?,
-                );
-            } else {
-                bits.push(part.parse::<u32>().map_err(invalid)?);
-            }
-        }
-        Ok(bits)
+        pmu_data::perf_math::parse_format_bit_positions(value)
+            .ok_or_else(|| invalid(format!("invalid sysfs format bitfield '{value}'")))
     }
 
     fn apply_bits(target: &mut u64, bits: &[u32], value: u64) {
-        for (source, destination) in bits.iter().enumerate() {
-            if value & (1_u64 << source) != 0 {
-                *target |= 1_u64 << destination;
-            }
-        }
+        *target = pmu_data::perf_math::scatter_bits(*target, bits, value);
     }
     fn first_cpu(value: &str) -> Option<u32> {
         value
