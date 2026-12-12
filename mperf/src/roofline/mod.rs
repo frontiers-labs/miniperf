@@ -11,8 +11,8 @@ use std::{
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use libprof::{Counter, Process};
-use mperf_data::{RooflineInfo, RooflineMethodInfo, ScenarioInfo};
-use object::{Object, ObjectSymbol};
+use mperf_data::{RooflineMethodInfo, ScenarioInfo};
+use object::Object;
 
 use crate::{Scenario, event_dispatcher::EventDispatcher, utils::counter_to_event_ty};
 
@@ -24,7 +24,6 @@ mod qemu;
 pub enum BackendKind {
     #[default]
     Auto,
-    Compiler,
     Qemu,
     #[value(name = "dynamorio")]
     DynamoRio,
@@ -56,11 +55,6 @@ impl Options {
         {
             anyhow::bail!(
                 "--qemu, --qemu-plugin, --qemu-arg, --dynamorio, and --dynamorio-client are only valid with the roofline or mem scenario"
-            );
-        }
-        if self.backend == BackendKind::Compiler && (has_qemu_options || has_dynamorio_options) {
-            anyhow::bail!(
-                "--qemu, --qemu-plugin, --qemu-arg, --dynamorio, and --dynamorio-client cannot be used with --roofline-backend compiler"
             );
         }
         if self.backend == BackendKind::Qemu && has_dynamorio_options {
@@ -101,11 +95,6 @@ trait RooflineBackend {
     ) -> BackendFuture<'a>;
 }
 
-struct CompilerBackend {
-    allocations: crate::source::AllocationMode,
-    method: RooflineMethodInfo,
-}
-
 pub async fn record(
     options: &Options,
     dispatcher: Arc<EventDispatcher>,
@@ -134,10 +123,6 @@ pub async fn record(
 
     let backend: Box<dyn RooflineBackend> = match selected.backend {
         BackendKind::Auto => unreachable!("automatic Roofline method must resolve to a backend"),
-        BackendKind::Compiler => Box::new(CompilerBackend {
-            allocations: options.allocations,
-            method: selected.info,
-        }),
         BackendKind::Qemu => Box::new(qemu::QemuBackend::new(
             options,
             selected.performance == PerformanceSource::Native,
@@ -283,15 +268,6 @@ fn select_method(options: &Options, command: &[String]) -> Result<SelectedMethod
             }
             Ok(dynamorio_method(false, guest.path))
         }
-        BackendKind::Compiler => {
-            if !guest.compiler_instrumented {
-                anyhow::bail!(
-                    "compiler Roofline was requested, but '{}' does not contain complete miniperf loop instrumentation",
-                    guest.path.display()
-                );
-            }
-            Ok(compiler_method(false, guest.path))
-        }
         BackendKind::Auto => {
             // The riscv64 DynamoRIO client currently stalls at a few
             // thousand instructions per second, so QEMU comes first there.
@@ -311,14 +287,11 @@ fn select_method(options: &Options, command: &[String]) -> Result<SelectedMethod
                     guest.path.display()
                 );
             }
-            if guest.compiler_instrumented {
-                return Ok(compiler_method(true, guest.path));
-            }
 
             let qemu_error = qemu_probe.unwrap_err();
             let dynamorio_error = dynamorio_probe.unwrap_err();
             anyhow::bail!(
-                "no accurate Roofline method is available for '{}': DynamoRIO accounting is unavailable ({dynamorio_error:#}), QEMU accounting is unavailable ({qemu_error:#}), and the executable has no miniperf loop instrumentation",
+                "no accurate Roofline method is available for '{}': DynamoRIO accounting is unavailable ({dynamorio_error:#}), and QEMU accounting is unavailable ({qemu_error:#})",
                 guest.path.display()
             )
         }
@@ -391,30 +364,9 @@ fn qemu_method(automatic: bool, native: bool, executable: PathBuf) -> SelectedMe
     }
 }
 
-fn compiler_method(automatic: bool, executable: PathBuf) -> SelectedMethod {
-    SelectedMethod {
-        backend: BackendKind::Compiler,
-        performance: PerformanceSource::Native,
-        executable,
-        info: RooflineMethodInfo {
-            selection: if automatic { "auto" } else { "explicit" }.to_string(),
-            accounting: "compiler".to_string(),
-            performance: "native".to_string(),
-            traffic: "architectural".to_string(),
-            quality: "compiler-instrumented".to_string(),
-            reason: "native timing and detected miniperf compiler instrumentation".to_string(),
-            warnings: vec![
-                "the legacy compiler backend only reports loops transformed by the miniperf LLVM pass"
-                    .to_string(),
-            ],
-        },
-    }
-}
-
 struct GuestInfo {
     path: PathBuf,
     architecture: object::Architecture,
-    compiler_instrumented: bool,
 }
 
 fn inspect_guest(path: &Path) -> Result<GuestInfo> {
@@ -428,24 +380,9 @@ fn inspect_guest(path: &Path) -> Result<GuestInfo> {
         .with_context(|| format!("read Roofline executable '{}'", path.display()))?;
     let object = object::File::parse(data.as_slice())
         .with_context(|| format!("parse Roofline executable '{}'", path.display()))?;
-    let instrumentation_symbols = object
-        .symbols()
-        .chain(object.dynamic_symbols())
-        .filter_map(|symbol| symbol.name().ok())
-        .filter(|name| {
-            matches!(
-                *name,
-                "mperf_roofline_internal_notify_loop_begin"
-                    | "mperf_roofline_internal_notify_loop_end"
-                    | "mperf_roofline_internal_notify_loop_stats"
-            )
-        })
-        .collect::<std::collections::HashSet<_>>();
-    let compiler_instrumented = instrumentation_symbols.len() == 3;
     Ok(GuestInfo {
         path,
         architecture: object.architecture(),
-        compiler_instrumented,
     })
 }
 
@@ -476,73 +413,6 @@ pub(crate) fn uses_native_performance(options: &Options, command: &[String]) -> 
         anyhow::bail!("record roofline requires a command");
     }
     Ok(select_method(options, command)?.performance == PerformanceSource::Native)
-}
-
-impl RooflineBackend for CompilerBackend {
-    fn record<'a>(
-        &'a self,
-        dispatcher: Arc<EventDispatcher>,
-        command: &'a [String],
-        output_directory: &'a Path,
-    ) -> BackendFuture<'a> {
-        Box::pin(async move {
-            let exe_path = executable_directory()?.to_string_lossy().to_string();
-            let ld_path = match std::env::var("LD_LIBRARY_PATH") {
-                Ok(path) => format!("{path}:{exe_path}:{exe_path}/../lib"),
-                Err(_) => format!("{exe_path}:{exe_path}/../lib"),
-            };
-            let collector_env = libprof::Source::child_environment(
-                &libprof::InternalEventsSource {
-                    roofline_instrumented: false,
-                },
-                output_directory,
-            );
-
-            println!(
-                "Run 1: collecting performance data for '{}'",
-                command.join(" ")
-            );
-            let mut baseline_env = collector_env.clone();
-            baseline_env.push(("LD_LIBRARY_PATH".to_string(), ld_path.clone()));
-            let baseline = profile_command(
-                dispatcher.clone(),
-                command,
-                baseline_env,
-                None,
-                bandwidth_timeline_path(output_directory),
-                self.allocations,
-                output_directory,
-            )
-            .await?;
-
-            println!(
-                "Run 2: collecting compiler-instrumented loop statistics for '{}'",
-                command.join(" ")
-            );
-            let mut instrumented_env = libprof::Source::child_environment(
-                &libprof::InternalEventsSource {
-                    roofline_instrumented: true,
-                },
-                output_directory,
-            );
-            instrumented_env.push(("LD_LIBRARY_PATH".to_string(), ld_path));
-            let process = Process::new(command, &instrumented_env)?;
-            process.cont();
-            process.wait()?;
-            ensure_process_success(&process, "compiler Roofline accounting run")?;
-
-            let mut method = self.method.clone();
-            method.warnings.extend(baseline.warnings);
-
-            Ok(ScenarioInfo::Roofline(RooflineInfo {
-                backend: "compiler".to_string(),
-                perf_pid: baseline.pid,
-                counters: baseline.counters,
-                inst_pid: process.pid(),
-                method: Some(Box::new(method)),
-            }))
-        })
-    }
 }
 
 struct ProfiledRun {

@@ -755,21 +755,30 @@ pub unsafe extern "C" fn rc_finalize(session: *mut Session) -> i32 {
         .saturating_add(flush.bytes_store);
 
     let output = inner.output.clone();
-    artifacts::write_counts(&output, &inner.counters);
-    artifacts::write_cfg(
-        &output.with_extension("cfg"),
-        Some(CacheDescription {
-            line_size: inner.cache.line_size(),
-            capacity: inner.cache.capacity(),
-            associativity: inner.cache.associativity(),
-        }),
-        inner.image,
-        &inner.cfg,
-    );
-    if let Some(memory) = inner.memory.as_ref() {
-        artifacts::write_memory(&output.with_extension("memory.json"), &memory.artifact());
+    let result = (|| -> std::io::Result<()> {
+        artifacts::write_counts(&output, &inner.counters)?;
+        artifacts::write_cfg(
+            &output.with_extension("cfg"),
+            Some(CacheDescription {
+                line_size: inner.cache.line_size(),
+                capacity: inner.cache.capacity(),
+                associativity: inner.cache.associativity(),
+            }),
+            inner.image,
+            &inner.cfg,
+        )?;
+        if let Some(memory) = inner.memory.as_ref() {
+            artifacts::write_memory(&output.with_extension("memory.json"), &memory.artifact())?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("miniperf roofline-core: failed to write artifacts: {err}");
+            -1
+        }
     }
-    0
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use libc::{
     close, ftruncate, mmap, munmap, shm_open, shm_unlink, MAP_FAILED, MAP_SHARED, O_CREAT, O_RDWR,
-    PROT_WRITE, S_IRUSR, S_IWUSR,
+    PROT_READ, PROT_WRITE, S_IRUSR, S_IWUSR,
 };
 
 pub struct Shmem {
@@ -67,24 +67,45 @@ impl Shmem {
         size: usize,
         flags: i32,
     ) -> Result<(i32, *mut c_void), std::io::Error> {
-        let name = CString::new(name)?;
-        let fd = shm_open(name.as_ptr(), flags, (S_IRUSR | S_IWUSR) as libc::c_uint);
+        let c_name = CString::new(name)?;
+        let created = flags & O_CREAT != 0;
+        let fd = shm_open(c_name.as_ptr(), flags, (S_IRUSR | S_IWUSR) as libc::c_uint);
 
         if fd == -1 {
-            eprintln!("fd == -1\n");
             return Err(std::io::Error::last_os_error());
         }
 
-        if flags & O_CREAT != 0 && ftruncate(fd, size as i64) == -1 {
-            eprintln!("ftruncate fail\n");
-            return Err(std::io::Error::last_os_error());
+        let cleanup = |err: std::io::Error| {
+            close(fd);
+            if created {
+                shm_unlink(c_name.as_ptr());
+            }
+            err
+        };
+
+        if created {
+            let len = libc::off_t::try_from(size).map_err(|_| {
+                cleanup(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "shared-memory size exceeds off_t",
+                ))
+            })?;
+            if ftruncate(fd, len) == -1 {
+                return Err(cleanup(std::io::Error::last_os_error()));
+            }
         }
 
-        let addr = mmap(std::ptr::null_mut(), size, PROT_WRITE, MAP_SHARED, fd, 0);
+        let addr = mmap(
+            std::ptr::null_mut(),
+            size,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            0,
+        );
 
         if addr == MAP_FAILED {
-            eprintln!("mmap failed");
-            return Err(std::io::Error::last_os_error());
+            return Err(cleanup(std::io::Error::last_os_error()));
         }
 
         Ok((fd, addr))

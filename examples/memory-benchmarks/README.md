@@ -26,18 +26,5 @@ accepts an optional problem size and repeat count. The defaults target roughly
 for stable wall-clock rates and high-confidence Roofline sampling. Pass smaller
 repeat counts explicitly when iterating on exact memory analysis under QEMU.
 
-Build native compiler-backend Roofline variants after building miniperf's
-collector library:
-
-```sh
-cargo build -p collector
-make -C examples/memory-benchmarks roofline
-```
-
-These variants submit explicit algorithmic operation and byte counts for the
-timed top-level kernel. This allows the full 15-second workload to be measured
-twice natively; the counts describe source-level work rather than modeled DRAM
-traffic.
-
 The checked-in sources are benchmarks, while generated recordings belong under
 `target/memory-benchmarks/results/` and are intentionally not versioned.

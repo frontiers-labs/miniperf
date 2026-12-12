@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Runs Kani bounded model-checking proofs on pure and low-level workspace crates.
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.." || exit 1
+
+if ! command -v cargo-kani >/dev/null 2>&1; then
+    echo "SKIP: cargo-kani is not installed" >&2
+    exit 3
+fi
+
+crates=(
+    miniperf-pmu-data
+    shmem
+    miniperf-shim-libc
+    miniperf-roofline-core
+)
+
+status=0
+for crate in "${crates[@]}"; do
+    printf -- '--- kani: %s ---\n' "${crate}"
+    if ! cargo kani -p "${crate}" --output-format terse -j; then
+        status=1
+    fi
+done
+exit "${status}"

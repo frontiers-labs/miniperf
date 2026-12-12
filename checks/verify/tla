@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Runs TLC model checking over every TLA+ specification in verify/tla/.
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.." || exit 1
+
+if ! command -v java >/dev/null 2>&1; then
+    echo "SKIP: java is not installed" >&2
+    exit 3
+fi
+
+jar="${TLA2TOOLS_JAR:-}"
+if [[ -z "${jar}" ]]; then
+    for candidate in \
+        "${HOME}/.local/share/tlaplus/tla2tools.jar" \
+        "deps/cache/tla2tools.jar" \
+        "/usr/share/java/tla2tools.jar" \
+        "/opt/tlaplus/tla2tools.jar"; do
+        if [[ -f "${candidate}" ]]; then
+            jar="${candidate}"
+            break
+        fi
+    done
+fi
+
+if [[ -z "${jar}" || ! -f "${jar}" ]]; then
+    echo "SKIP: tla2tools.jar is not installed (set TLA2TOOLS_JAR)" >&2
+    exit 3
+fi
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/mperf-tlc.XXXXXX")"
+trap 'rm -rf "${work}"' EXIT
+
+status=0
+found=0
+for spec in verify/tla/*.tla; do
+    [[ -f "${spec}" ]] || continue
+    base="${spec%.tla}"
+    cfg="${base}.cfg"
+    [[ -f "${cfg}" ]] || continue
+    name="$(basename "${base}")"
+    found=1
+    printf -- '--- tlc: %s ---\n' "${name}"
+    if ! java -XX:+UseParallelGC -cp "${jar}" tlc2.TLC \
+        -workers auto -cleanup \
+        -metadir "${work}/${name}" \
+        -config "${cfg}" "${spec}"; then
+        status=1
+    fi
+done
+
+if [[ "${found}" -eq 0 ]]; then
+    echo "FAIL: no TLA+ specifications found under verify/tla/" >&2
+    exit 1
+fi
+exit "${status}"

@@ -325,7 +325,7 @@ pub fn classify_aarch64(mnemonic: &str, disassembly: &str) -> BlockCost {
         if let Some((elements, _)) = aarch64_arrangement(disassembly) {
             cost.vector_int = operations * elements;
         } else {
-            cost.scalar_int = 1;
+            cost.scalar_int = operations;
         }
     }
 
@@ -578,5 +578,65 @@ mod tests {
 
         let logic = classify_aarch64("ldr", "ldr (%x0) -> %q1");
         assert_eq!(logic, BlockCost::default());
+
+        let madd = classify_aarch64("madd", "madd %x0 %x1 %x2 %x3 -> %x0");
+        assert_eq!(madd.scalar_int, 2);
+
+        let msub = classify_aarch64("msub", "msub %w0 %w1 %w2 %w3 -> %w0");
+        assert_eq!(msub.scalar_int, 2);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_rvv_sew_bounds_and_vill() {
+        let vtype: u64 = kani::any();
+        let xlen: u32 = kani::any();
+
+        match rvv_sew(vtype, xlen) {
+            None => {
+                // Must be invalid xlen, vill set, or shift overflow.
+                let invalid_xlen = xlen == 0 || xlen > 64;
+                let vill = !invalid_xlen && (vtype & (1_u64 << (xlen - 1)) != 0);
+                assert!(invalid_xlen || vill);
+            }
+            Some(sew) => {
+                assert!((1..=64).contains(&xlen));
+                assert_eq!(vtype & (1_u64 << (xlen - 1)), 0);
+                assert!(sew >= 8);
+                assert!(sew.is_power_of_two());
+                assert!(sew <= 1024);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_active_elements_bounds() {
+        let start: u64 = kani::any();
+        let end: u64 = kani::any();
+        let use_mask: bool = kani::any();
+
+        if !use_mask {
+            let count = active_elements(start, end, None).unwrap();
+            assert_eq!(count, end.saturating_sub(start));
+            return;
+        }
+
+        let mask: [u8; 2] = kani::any();
+        kani::assume(end <= 32);
+        kani::assume(start <= 32);
+        match active_elements(start, end, Some(&mask)) {
+            None => {
+                assert!(end > (mask.len() as u64) * 8);
+            }
+            Some(count) => {
+                assert!(end <= (mask.len() as u64) * 8);
+                assert!(count <= end.saturating_sub(start));
+            }
+        }
     }
 }

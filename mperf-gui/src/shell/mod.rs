@@ -317,6 +317,7 @@ pub struct ShellView {
     recent_results: Vec<PathBuf>,
 
     session: Option<Arc<ShellSession>>,
+    session_generation: u64,
     loading: Option<PathBuf>,
     load_error: Option<String>,
     picking_directory: bool,
@@ -438,6 +439,7 @@ impl ShellView {
             override_dark,
             recent_results: recent::load(),
             session: None,
+            session_generation: 0,
             loading: None,
             load_error: None,
             picking_directory: false,
@@ -523,6 +525,7 @@ impl ShellView {
     fn install_session(&mut self, session: Arc<ShellSession>, cx: &mut Context<Self>) {
         let _ = recent::remember(&mut self.recent_results, &session.result_directory);
         self.region_timeline = Some(std::rc::Rc::new(regions::RegionTimeline::new(&session)));
+        self.session_generation += 1;
         self.session = Some(session);
         self.filter.clear();
         self.collapsed_regions.clear();
@@ -616,6 +619,10 @@ impl ShellView {
         self.filter_generation * 4 + stacks * 2 + weight
     }
 
+    fn spatial_key(&self) -> u64 {
+        self.filter.spatial_key(self.session_generation)
+    }
+
     fn request<T: Send + Sync + 'static>(
         &mut self,
         cx: &mut Context<Self>,
@@ -662,7 +669,7 @@ impl ShellView {
             Some(ViewId::Structures) => structures::ensure(self, cx),
             Some(ViewId::FlameScope) => self.request(
                 cx,
-                self.filter.spatial_key(),
+                self.spatial_key(),
                 GlobalFilter::spatial,
                 |this| &mut this.scope,
                 |session, filter| {
@@ -673,7 +680,7 @@ impl ShellView {
             Some(ViewId::Cores) => {
                 self.request(
                     cx,
-                    self.filter.spatial_key(),
+                    self.spatial_key(),
                     GlobalFilter::spatial,
                     |this| &mut this.cpu_lanes,
                     |session, filter| {

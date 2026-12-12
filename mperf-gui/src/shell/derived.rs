@@ -35,10 +35,7 @@ impl<T> Derived<T> {
             return false;
         }
         self.inflight = None;
-        let Some(value) = value else {
-            return false;
-        };
-        self.value = Some(value);
+        self.value = value;
         self.key = Some(key);
         true
     }

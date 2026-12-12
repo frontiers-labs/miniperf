@@ -2,9 +2,6 @@
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #endif
-#ifdef MINIPERF_MANUAL_ROOFLINE
-#include "roofline.h"
-#endif
 
 int main(int argc, char **argv) {
     const size_t n = bench_size_arg(argc, argv, 1, 512, "matrix size");
@@ -25,9 +22,6 @@ int main(int argc, char **argv) {
     }
 
     const double start = bench_seconds();
-#ifdef MINIPERF_MANUAL_ROOFLINE
-    void *roofline = bench_roofline_begin(__LINE__ + 1, __FILE__);
-#endif
     for (size_t r = 0; r < repeats; ++r) {
         for (size_t i = 0; i < n; ++i) {
             for (size_t k = 0; k < n; ++k) {
@@ -65,16 +59,6 @@ int main(int argc, char **argv) {
             }
         }
     }
-#ifdef MINIPERF_MANUAL_ROOFLINE
-    const uint64_t updates = (uint64_t)n * n * n * repeats;
-    const struct mperf_loop_stats roofline_stats = {
-        .trip_count = updates,
-        .bytes_load = (uint64_t)n * n * 16,
-        .bytes_store = (uint64_t)n * n * 8,
-        .vector_double_ops = updates * 2,
-    };
-    bench_roofline_end(roofline, &roofline_stats);
-#endif
     const double elapsed = bench_seconds() - start;
 
     double checksum = 0.0;

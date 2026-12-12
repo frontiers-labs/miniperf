@@ -1,7 +1,4 @@
 #include "bench.h"
-#ifdef MINIPERF_MANUAL_ROOFLINE
-#include "roofline.h"
-#endif
 
 int main(int argc, char **argv) {
     const size_t n = bench_size_arg(argc, argv, 1, 1u << 24, "element count");
@@ -22,9 +19,6 @@ int main(int argc, char **argv) {
     }
 
     const double start = bench_seconds();
-#ifdef MINIPERF_MANUAL_ROOFLINE
-    void *roofline = bench_roofline_begin(__LINE__ + 1, __FILE__);
-#endif
     for (size_t p = 0; p < passes; ++p) {
         const double scalar = 0.5 + (double)p * 0.03125;
         for (size_t i = 0; i < n; ++i) {
@@ -34,16 +28,6 @@ int main(int argc, char **argv) {
         a = b;
         b = tmp;
     }
-#ifdef MINIPERF_MANUAL_ROOFLINE
-    const uint64_t updates = (uint64_t)n * passes;
-    const struct mperf_loop_stats roofline_stats = {
-        .trip_count = updates,
-        .bytes_load = updates * 16,
-        .bytes_store = updates * 8,
-        .vector_double_ops = updates * 2,
-    };
-    bench_roofline_end(roofline, &roofline_stats);
-#endif
     const double elapsed = bench_seconds() - start;
 
     double checksum = 0.0;

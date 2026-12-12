@@ -3,7 +3,10 @@ use std::{ffi::CStr, sync::atomic::AtomicU64};
 use perf_event_open_sys::bindings::{
     perf_event_header, perf_event_mmap_page, PERF_RECORD_LOST, PERF_RECORD_MMAP, PERF_RECORD_SAMPLE,
 };
-use smallvec::{SmallVec, ToSmallVec};
+use pmu_data::perf_math::{
+    read_u64_ne as read_u64, sample_branch_stack_range, sample_callchain_range, sample_values_range,
+};
+use smallvec::SmallVec;
 
 use super::branch::{BranchMode, BranchRecord};
 use crate::sink::UserRegs;
@@ -141,26 +144,26 @@ impl Records {
     }
 
     unsafe fn data_head(&self) -> u64 {
-        let atomic = AtomicU64::from_ptr(&mut (*self.metadata).data_head as *mut u64);
+        let atomic = AtomicU64::from_ptr(std::ptr::addr_of_mut!((*self.metadata).data_head));
         atomic.load(std::sync::atomic::Ordering::Acquire)
     }
 
     unsafe fn data_tail(&self) -> u64 {
-        let atomic = AtomicU64::from_ptr(&mut (*self.metadata).data_tail as *mut u64);
+        let atomic = AtomicU64::from_ptr(std::ptr::addr_of_mut!((*self.metadata).data_tail));
         atomic.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn data_size(&self) -> usize {
-        unsafe { (*self.metadata).data_size as usize }
+        unsafe { std::ptr::addr_of!((*self.metadata).data_size).read() as usize }
     }
 
     fn data_offset(&self) -> usize {
-        unsafe { (*self.metadata).data_offset as usize }
+        unsafe { std::ptr::addr_of!((*self.metadata).data_offset).read() as usize }
     }
 
     fn update_tail(&mut self, offset: usize) {
         unsafe {
-            let atomic = AtomicU64::from_ptr(&mut (*self.metadata).data_tail as *mut u64);
+            let atomic = AtomicU64::from_ptr(std::ptr::addr_of_mut!((*self.metadata).data_tail));
             atomic.fetch_add(offset as u64, std::sync::atomic::Ordering::Release);
         }
     }
@@ -312,73 +315,65 @@ impl SampleFormat {
     }
 
     fn read_values(&self, record: &[u8]) -> SmallVec<[EventValue; 4]> {
-        let values_offset = std::mem::size_of::<SampleFormat>();
-        let count = self.read.nr as usize;
-        let values_end = values_offset + count.saturating_mul(std::mem::size_of::<EventValue>());
-
-        if record.len() < values_end {
+        let header_size = std::mem::size_of::<SampleFormat>();
+        let value_size = std::mem::size_of::<EventValue>();
+        let Some((start, end)) =
+            sample_values_range(record.len(), header_size, self.read.nr, value_size)
+        else {
             return SmallVec::new();
-        }
+        };
 
-        unsafe {
-            std::slice::from_raw_parts(
-                record.as_ptr().add(values_offset) as *const EventValue,
-                count,
-            )
-            .to_smallvec()
+        let mut values = SmallVec::with_capacity((end - start) / value_size);
+        let mut offset = start;
+        while offset < end {
+            let Some(value) = read_u64(record, offset) else {
+                break;
+            };
+            let Some(id) = read_u64(record, offset + 8) else {
+                break;
+            };
+            values.push(EventValue { value, id });
+            offset += value_size;
         }
+        values
     }
 
     fn read_callchain(&self, record: &[u8]) -> SmallVec<[u64; 8]> {
-        let values_offset = std::mem::size_of::<SampleFormat>();
-        let values_size = self.read.nr as usize * std::mem::size_of::<EventValue>();
-        let base_offset = values_offset + values_size;
-
-        if record.len() < base_offset + std::mem::size_of::<u64>() {
+        let Some((entries_start, _entries_end, nr_callchain)) = sample_callchain_range(
+            record,
+            std::mem::size_of::<SampleFormat>(),
+            self.read.nr,
+            std::mem::size_of::<EventValue>(),
+        ) else {
             return SmallVec::new();
-        }
-
-        let mut len_bytes = [0u8; std::mem::size_of::<u64>()];
-        len_bytes.copy_from_slice(&record[base_offset..base_offset + std::mem::size_of::<u64>()]);
-        let nr_callchain = u64::from_ne_bytes(len_bytes) as usize;
-
-        let callchain_offset = base_offset + std::mem::size_of::<u64>();
-        let callchain_end =
-            callchain_offset + nr_callchain.saturating_mul(std::mem::size_of::<u64>());
-
-        if record.len() < callchain_end {
-            return SmallVec::new();
-        }
-
-        let slice = unsafe {
-            std::slice::from_raw_parts(
-                record.as_ptr().add(callchain_offset) as *const u64,
-                nr_callchain,
-            )
         };
 
-        if slice.len() > 1 {
-            slice[1..].to_smallvec()
-        } else {
-            slice.to_smallvec()
+        let skip = usize::from(nr_callchain > 1);
+        let mut frames = SmallVec::with_capacity(nr_callchain.saturating_sub(skip));
+        for index in skip..nr_callchain {
+            let Some(frame) = read_u64(record, entries_start + index * 8) else {
+                break;
+            };
+            frames.push(frame);
         }
+        frames
     }
 
     fn callchain_end(&self, record: &[u8]) -> Option<usize> {
-        let base = std::mem::size_of::<SampleFormat>()
-            .checked_add((self.read.nr as usize).checked_mul(std::mem::size_of::<EventValue>())?)?;
-        let nr = read_u64(record, base)? as usize;
-        base.checked_add(std::mem::size_of::<u64>())?
-            .checked_add(nr.checked_mul(std::mem::size_of::<u64>())?)
-            .filter(|end| *end <= record.len())
+        let (_, end, _) = sample_callchain_range(
+            record,
+            std::mem::size_of::<SampleFormat>(),
+            self.read.nr,
+            std::mem::size_of::<EventValue>(),
+        )?;
+        Some(end)
     }
 
     fn branch_stack_end(&self, record: &[u8]) -> Option<usize> {
         let base = self.callchain_end(record)?;
-        let nr = read_u64(record, base)? as usize;
-        base.checked_add(8)?
-            .checked_add(nr.checked_mul(std::mem::size_of::<BranchEntry>())?)
-            .filter(|end| *end <= record.len())
+        let (_, end, _) =
+            sample_branch_stack_range(record, base, std::mem::size_of::<BranchEntry>())?;
+        Some(end)
     }
 
     fn read_branch_callstack(&self, record: &[u8], mode: BranchMode) -> SmallVec<[u64; 8]> {
@@ -632,12 +627,6 @@ fn branch_records(
             from: read_u64(record, offset).unwrap_or_default(),
             flags: read_u64(record, offset + 16).unwrap_or_default(),
         })
-}
-
-fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    let end = offset.checked_add(8)?;
-    let value: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
-    Some(u64::from_ne_bytes(value))
 }
 
 impl ProcMmap {

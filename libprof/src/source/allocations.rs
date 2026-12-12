@@ -78,10 +78,7 @@ impl Source for AllocationSource {
         })
     }
     fn child_environment(&self, directory: &Path) -> Vec<(String, String)> {
-        let mut env = super::InternalEventsSource {
-            roofline_instrumented: false,
-        }
-        .child_environment(directory);
+        let mut env = super::InternalEventsSource.child_environment(directory);
         env.push(("MPERF_ALLOCATION_CHANNEL".into(), self.channel.clone()));
         env.push((
             "MPERF_ALLOCATION_STACK_EVERY".into(),
@@ -103,7 +100,7 @@ impl Source for AllocationSource {
         if !context.launched() {
             return Ok(());
         }
-        let receiver = self
+        let mut receiver = self
             .receiver
             .take()
             .ok_or_else(|| anyhow::anyhow!("allocation channel is missing"))?;

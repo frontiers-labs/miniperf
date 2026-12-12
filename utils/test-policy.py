@@ -8,8 +8,11 @@ what makes a hand-built pmu_counters table impossible rather than discouraged.
 """
 import json
 import pathlib
+import re
 import subprocess
 import sys
+
+CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\([^\]]*\btest\b[^\]]*\)\s*\]")
 
 ALLOWED = {
     "miniperf-pmu-data",
@@ -54,8 +57,8 @@ for package in metadata["packages"]:
             problems.append(f"{name} target `{target['name']}` still has test = true")
     for source in crate.rglob("src/**/*.rs"):
         text = source.read_text(encoding="utf-8", errors="replace")
-        if "#[cfg(test)]" in text:
-            problems.append(f"{source.relative_to(root)} has #[cfg(test)]")
+        if CFG_TEST_RE.search(text):
+            problems.append(f"{source.relative_to(root)} has #[cfg(...test...)]")
 
 if problems:
     print("test policy violations:", file=sys.stderr)

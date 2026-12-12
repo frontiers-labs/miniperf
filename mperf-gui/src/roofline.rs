@@ -110,7 +110,7 @@ impl RooflineData {
                 .iter()
                 .map(|level| (level.level.as_str(), level.gbytes_per_second))
                 .collect::<Vec<_>>(),
-            "dram" | "dram-model" => vec![("DRAM", dram)],
+            "dram" | "dram-model" | "dram-measured" => vec![("DRAM", dram)],
             _ => Vec::new(),
         };
         roofs.retain(|(_, bandwidth)| bandwidth.is_finite() && *bandwidth > 0.0);

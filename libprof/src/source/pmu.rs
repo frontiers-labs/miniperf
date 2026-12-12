@@ -181,10 +181,7 @@ impl Source for PreciseMemorySource {
     /// capture around `malloc`/`free`; the unthrottled allocation stream alone
     /// carries no call stacks.
     fn child_environment(&self, directory: &Path) -> Vec<(String, String)> {
-        super::InternalEventsSource {
-            roofline_instrumented: false,
-        }
-        .child_environment(directory)
+        super::InternalEventsSource.child_environment(directory)
     }
 
     fn probe(&self, _directory: &Path) -> Availability {

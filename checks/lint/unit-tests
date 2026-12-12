@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Runs the fast pure unit tests permitted by utils/test-policy.py.
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.." || exit 1
+cargo test \
+    -p miniperf-pmu-data \
+    -p mperf-data \
+    -p shmem \
+    -p miniperf-roofline-core \
+    -p miniperf-symbolize \
+    -p event-import

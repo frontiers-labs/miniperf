@@ -3,6 +3,11 @@
 
 /// Arithmetic expression parser used by TMA scenario formulas.
 pub mod arith_parser;
+/// Pure CPU hardware identifier to PMU family mapping.
+pub mod cpu_id;
+/// Pure Linux `perf_event` arithmetic, sysfs bitfield scattering, and sample
+/// record offset parsing.
+pub mod perf_math;
 
 use std::collections::{BTreeSet, HashMap};
 

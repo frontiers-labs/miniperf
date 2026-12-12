@@ -7,7 +7,7 @@ A scenario is a question and the measurement plan that answers it. `mperf record
 | [`snapshot`](scenario-snapshot.md) | Which resource is this process tree short of, and what should I measure next? | both | root for the BPF collector |
 | [`tma`](scenario-hotspots.md) | Which functions are hot, and is the pipeline stalled on memory, on execution, on fetch, or on mispredictions? | launch | a CPU with a top-down model |
 | [`mem`](scenario-mem.md) | How big is the working set, how well does it use cache lines, and how much DRAM traffic does it cause? | launch | QEMU or DynamoRIO, native executable |
-| [`roofline`](scenario-roofline.md) | How close is each loop to the machine's compute and bandwidth ceilings? | launch | QEMU or DynamoRIO, or compiler instrumentation |
+| [`roofline`](scenario-roofline.md) | How close is each loop to the machine's compute and bandwidth ceilings? | launch | QEMU or DynamoRIO |
 
 Start with `snapshot` when you do not know where the problem is. Its findings table names the scenario to run next.
 

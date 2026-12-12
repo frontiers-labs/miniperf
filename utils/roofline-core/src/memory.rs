@@ -21,13 +21,8 @@ impl LineFootprint {
         }
         let first_word = (start / 64) as usize;
         let last_word = ((end - 1) / 64) as usize;
-        for (word, bits) in self
-            .bytes
-            .iter_mut()
-            .enumerate()
-            .take(last_word + 1)
-            .skip(first_word)
-        {
+        for (offset_idx, slot) in self.bytes[first_word..=last_word].iter_mut().enumerate() {
+            let word = first_word + offset_idx;
             let word_start = (word as u64).saturating_mul(64);
             let first_bit = start.saturating_sub(word_start).min(64) as u32;
             let last_bit = end.saturating_sub(word_start).min(64) as u32;
@@ -41,7 +36,7 @@ impl LineFootprint {
             } else {
                 (1_u64 << first_bit) - 1
             };
-            *bits |= below_last & !below_first;
+            *slot |= below_last & !below_first;
         }
     }
 
@@ -101,6 +96,19 @@ fn refresh(node: &mut Box<OrderNode>) {
     node.size = 1 + node_size(&node.left) + node_size(&node.right);
 }
 
+#[inline]
+fn set_empty_child(slot: &mut Option<Box<OrderNode>>, value: Option<Box<OrderNode>>) {
+    #[cfg(kani)]
+    {
+        assert!(slot.is_none());
+        std::mem::forget(std::mem::replace(slot, value));
+    }
+    #[cfg(not(kani))]
+    {
+        *slot = value;
+    }
+}
+
 fn split(
     root: Option<Box<OrderNode>>,
     key: u64,
@@ -110,12 +118,12 @@ fn split(
     };
     if root.key < key {
         let (left, right) = split(root.right.take(), key);
-        root.right = left;
+        set_empty_child(&mut root.right, left);
         refresh(&mut root);
         (Some(root), right)
     } else {
         let (left, right) = split(root.left.take(), key);
-        root.left = right;
+        set_empty_child(&mut root.left, right);
         refresh(&mut root);
         (left, Some(root))
     }
@@ -126,12 +134,14 @@ fn merge(left: Option<Box<OrderNode>>, right: Option<Box<OrderNode>>) -> Option<
         (None, right) => right,
         (left, None) => left,
         (Some(mut left), Some(right)) if left.priority >= right.priority => {
-            left.right = merge(left.right.take(), Some(right));
+            let merged = merge(left.right.take(), Some(right));
+            set_empty_child(&mut left.right, merged);
             refresh(&mut left);
             Some(left)
         }
         (Some(left), Some(mut right)) => {
-            right.left = merge(Some(left), right.left.take());
+            let merged = merge(Some(left), right.left.take());
+            set_empty_child(&mut right.left, merged);
             refresh(&mut right);
             Some(right)
         }
@@ -163,12 +173,12 @@ fn remove_and_retain(
     if key < root.key {
         let right_size = node_size(&root.right);
         let (left, found, below) = remove_and_retain(root.left.take(), key);
-        root.left = left;
+        set_empty_child(&mut root.left, left);
         removed = found;
         newer = below.saturating_add(1).saturating_add(right_size);
     } else {
         let (right, found, below) = remove_and_retain(root.right.take(), key);
-        root.right = right;
+        set_empty_child(&mut root.right, right);
         removed = found;
         newer = below;
     }
@@ -207,6 +217,15 @@ pub struct MemoryAnalysis {
     windows: Vec<WindowAccumulator>,
 }
 
+pub(crate) fn line_span(address: u64, size: u64, line_size: u64) -> Option<(u64, u64)> {
+    if size == 0 || line_size == 0 {
+        return None;
+    }
+    let first = address / line_size;
+    let last = address.saturating_add(size - 1) / line_size;
+    Some((first, last))
+}
+
 impl MemoryAnalysis {
     pub fn new(line_size: u64) -> Self {
         Self {
@@ -233,11 +252,9 @@ impl MemoryAnalysis {
         } else {
             self.load_bytes = self.load_bytes.saturating_add(size);
         }
-        if size == 0 {
+        let Some((first, last)) = line_span(address, size, self.line_size) else {
             return;
-        }
-        let first = address / self.line_size;
-        let last = address.saturating_add(size - 1) / self.line_size;
+        };
         for line in first..=last {
             self.references = self.references.saturating_add(1);
             let line_start = line.saturating_mul(self.line_size);
@@ -464,5 +481,178 @@ mod tests {
         assert_eq!(first_window.window_references, 1_024);
         assert_eq!(first_window.mean_lines, 257.5);
         assert_eq!(first_window.max_lines, 514);
+    }
+
+    #[test]
+    fn zero_line_size_does_not_divide_by_zero() {
+        let mut analysis = MemoryAnalysis::new(0);
+        analysis.access(0, 0x1000, 8, false);
+        assert_eq!(analysis.artifact().references, 0);
+        assert_eq!(analysis.artifact().architectural_load_bytes, 8);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn treap_valid_node(node: &OrderNode, min_key: Option<u64>, max_key: Option<u64>) -> bool {
+        if let Some(lo) = min_key {
+            if node.key <= lo {
+                return false;
+            }
+        }
+        if let Some(hi) = max_key {
+            if node.key >= hi {
+                return false;
+            }
+        }
+        if let Some(left) = &node.left {
+            if left.priority > node.priority || !treap_valid_node(left, min_key, Some(node.key)) {
+                return false;
+            }
+        }
+        if let Some(right) = &node.right {
+            if right.priority > node.priority || !treap_valid_node(right, Some(node.key), max_key) {
+                return false;
+            }
+        }
+        node.size == 1 + node_size(&node.left) + node_size(&node.right)
+    }
+
+    fn treap_valid(node: &Option<Box<OrderNode>>) -> bool {
+        match node {
+            None => true,
+            Some(n) => treap_valid_node(n, None, None),
+        }
+    }
+
+    fn make_leaf(key: u64, priority: u64) -> Box<OrderNode> {
+        Box::new(OrderNode {
+            key,
+            priority,
+            size: 1,
+            left: None,
+            right: None,
+        })
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn verify_treap_insert_preserves_invariants() {
+        let k1 = kani::any::<u8>() as u64;
+        let k2 = kani::any::<u8>() as u64;
+        let k3 = kani::any::<u8>() as u64;
+        kani::assume(k1 < k2 && k3 != k1 && k3 != k2);
+
+        let p1 = kani::any::<u8>() as u64;
+        let p2 = kani::any::<u8>() as u64;
+        let p3 = kani::any::<u8>() as u64;
+        kani::assume(p1 >= p2);
+
+        // Acyclic 2-node treap (k1 root -> right k2); symbolic k3 tests < k1, between k1..k2, and > k2.
+        let mut root_node = make_leaf(k1, p1);
+        set_empty_child(&mut root_node.right, Some(make_leaf(k2, p2)));
+        root_node.size = 2;
+
+        let root = insert(Some(root_node), make_leaf(k3, p3));
+        assert_eq!(node_size(&root), 3);
+        assert!(treap_valid(&root));
+        std::mem::forget(root);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn verify_treap_remove_balanced_exact_distance() {
+        let k1 = kani::any::<u64>();
+        let k2 = kani::any::<u64>();
+        let k3 = kani::any::<u64>();
+        kani::assume(k1 < k2 && k2 < k3);
+
+        let p1 = kani::any::<u64>();
+        let p2 = kani::any::<u64>();
+        let p3 = kani::any::<u64>();
+        kani::assume(p2 >= p1 && p2 >= p3);
+
+        // Balanced 3-node treap: exercises root merge of two non-empty subtrees, left descent, and right descent.
+        let mut root_node = make_leaf(k2, p2);
+        set_empty_child(&mut root_node.left, Some(make_leaf(k1, p1)));
+        set_empty_child(&mut root_node.right, Some(make_leaf(k3, p3)));
+        root_node.size = 3;
+
+        let (target, expected_greater) = if kani::any() {
+            (k1, 2_u64)
+        } else if kani::any() {
+            (k2, 1_u64)
+        } else {
+            (k3, 0_u64)
+        };
+        let (root_after, removed, distance) = remove_and_retain(Some(root_node), target);
+        assert!(removed.is_some());
+        assert_eq!(removed.as_ref().unwrap().key, target);
+        assert_eq!(distance, expected_greater);
+        assert_eq!(node_size(&root_after), 2);
+        assert!(treap_valid(&root_after));
+        std::mem::forget((root_after, removed));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn verify_treap_remove_skewed_exact_distance() {
+        let k1 = kani::any::<u64>();
+        let k2 = kani::any::<u64>();
+        let k3 = kani::any::<u64>();
+        kani::assume(k1 < k2 && k2 < k3);
+
+        let p1 = kani::any::<u64>();
+        let p2 = kani::any::<u64>();
+        let p3 = kani::any::<u64>();
+        kani::assume(p3 >= p2 && p2 >= p1);
+
+        // Left-skewed 3-node treap: exercises multi-level left-descent distance accumulation (below + 1 + right_size).
+        let mut mid = make_leaf(k2, p2);
+        set_empty_child(&mut mid.left, Some(make_leaf(k1, p1)));
+        mid.size = 2;
+        let mut root_node = make_leaf(k3, p3);
+        set_empty_child(&mut root_node.left, Some(mid));
+        root_node.size = 3;
+
+        let (target, expected_greater) = if kani::any() {
+            (k1, 2_u64)
+        } else if kani::any() {
+            (k2, 1_u64)
+        } else {
+            (k3, 0_u64)
+        };
+        let (root_after, removed, distance) = remove_and_retain(Some(root_node), target);
+        assert!(removed.is_some());
+        assert_eq!(removed.as_ref().unwrap().key, target);
+        assert_eq!(distance, expected_greater);
+        assert_eq!(node_size(&root_after), 2);
+        assert!(treap_valid(&root_after));
+        std::mem::forget((root_after, removed));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_line_span_zero_line_size_and_footprint_bounds() {
+        let address: u64 = kani::any();
+        let size: u64 = kani::any();
+        assert!(line_span(address, size, 0).is_none());
+
+        for line_size in [1_u64, 64, 128, 256] {
+            assert!(line_span(address, 0, line_size).is_none());
+            if let Some((first, last)) = line_span(address, size, line_size) {
+                assert!(first <= last);
+            }
+        }
+
+        let mut footprint = LineFootprint::default();
+        let offset: u64 = kani::any();
+        let len: u64 = kani::any();
+        let footprint_line_size: u64 = kani::any();
+        kani::assume((1..=256).contains(&footprint_line_size));
+        footprint.touch(offset, len, footprint_line_size);
+        assert!(footprint.count() <= footprint_line_size);
     }
 }

@@ -18,19 +18,28 @@ pub enum Operation {
     ReallocEnd = 4,
 }
 
+impl Operation {
+    /// Decodes a wire `u64` tag without allocating an error value.
+    pub const fn from_u64(value: u64) -> Option<Self> {
+        match value {
+            1 => Some(Self::Allocated),
+            2 => Some(Self::Freed),
+            3 => Some(Self::ReallocBegin),
+            4 => Some(Self::ReallocEnd),
+            _ => None,
+        }
+    }
+}
+
 impl TryFrom<u64> for Operation {
     type Error = std::io::Error;
     fn try_from(value: u64) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::Allocated),
-            2 => Ok(Self::Freed),
-            3 => Ok(Self::ReallocBegin),
-            4 => Ok(Self::ReallocEnd),
-            _ => Err(std::io::Error::new(
+        Self::from_u64(value).ok_or_else(|| {
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "unknown allocation operation",
-            )),
-        }
+            )
+        })
     }
 }
 
@@ -87,7 +96,7 @@ impl Allocation {
         if word(0) > u32::MAX as u64 || word(4) > u32::MAX as u64 {
             return None;
         }
-        let operation = Operation::try_from(word(5)).ok()?;
+        let operation = Operation::from_u64(word(5))?;
         let frame_count = usize::try_from(word(11)).ok()?;
         if frame_count > MAX_FRAMES || word(10) > 1 || word(12) > 4 {
             return None;
@@ -182,7 +191,155 @@ impl Sendable for Packet {
     fn as_raw_bytes(&self) -> Cow<'_, [u8]> {
         Cow::Borrowed(&self.0)
     }
-    fn from_raw_bytes(bytes: Vec<u8>) -> Self {
-        Self(bytes)
+    fn from_raw_bytes(bytes: Vec<u8>) -> Option<Self> {
+        Some(Self(bytes))
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_allocation_encode_decode_roundtrip() {
+        let op_raw: u64 = kani::any();
+        kani::assume((1..=4).contains(&op_raw));
+        let operation = Operation::from_u64(op_raw).unwrap();
+        let pid: u32 = kani::any();
+        let tid: u32 = kani::any();
+        let frame_count: usize = kani::any();
+        kani::assume(frame_count <= MAX_FRAMES);
+        let stack_status: u64 = kani::any();
+        kani::assume(stack_status <= 4);
+
+        let mut frames = [0_u64; MAX_FRAMES];
+        let frame_idx: usize = kani::any();
+        kani::assume(frame_idx < MAX_FRAMES);
+        let frame_val: u64 = kani::any();
+        frames[frame_idx] = frame_val;
+
+        let record = Allocation {
+            pid: u64::from(pid),
+            process_epoch: kani::any(),
+            sequence: kani::any(),
+            timestamp_ns: kani::any(),
+            tid: u64::from(tid),
+            operation,
+            operation_id: kani::any(),
+            old_address: kani::any(),
+            address: kani::any(),
+            requested_bytes: kani::any(),
+            retires_old: kani::any(),
+            stack_status,
+            frame_count,
+            frames,
+        };
+
+        let mut encoded = Vec::with_capacity(RECORD_BYTES);
+        record.encode(&mut encoded);
+        assert_eq!(encoded.len(), RECORD_BYTES);
+
+        let decoded = Allocation::decode(&encoded).expect("valid encoded Allocation must decode");
+        assert_eq!(decoded.pid, record.pid);
+        assert_eq!(decoded.process_epoch, record.process_epoch);
+        assert_eq!(decoded.sequence, record.sequence);
+        assert_eq!(decoded.timestamp_ns, record.timestamp_ns);
+        assert_eq!(decoded.tid, record.tid);
+        assert_eq!(decoded.operation, record.operation);
+        assert_eq!(decoded.operation_id, record.operation_id);
+        assert_eq!(decoded.old_address, record.old_address);
+        assert_eq!(decoded.address, record.address);
+        assert_eq!(decoded.requested_bytes, record.requested_bytes);
+        assert_eq!(decoded.retires_old, record.retires_old);
+        assert_eq!(decoded.stack_status, record.stack_status);
+        assert_eq!(decoded.frame_count, record.frame_count);
+        assert_eq!(decoded.frames[frame_idx], frame_val);
+    }
+
+    #[kani::proof]
+    fn verify_allocation_decode_rejects_invalid_bytes_safely() {
+        let bytes: [u8; RECORD_BYTES] = kani::any();
+        if let Some(decoded) = Allocation::decode(&bytes) {
+            assert!(decoded.pid <= u32::MAX as u64);
+            assert!(decoded.tid <= u32::MAX as u64);
+            assert!(decoded.frame_count <= MAX_FRAMES);
+            assert!(decoded.stack_status <= 4);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_batch_encode_decode_empty_roundtrip() {
+        let batch = Batch {
+            sequence: kani::any(),
+            produced: kani::any(),
+            producer_dropped: kani::any(),
+            channel_dropped_operations: kani::any(),
+            paused: kani::any(),
+            footer: kani::any(),
+            records: Vec::new(),
+        };
+        let packet = batch.encode();
+        let decoded = Batch::decode(&packet).expect("valid empty Batch must decode");
+        assert_eq!(decoded.sequence, batch.sequence);
+        assert_eq!(decoded.produced, batch.produced);
+        assert_eq!(decoded.producer_dropped, batch.producer_dropped);
+        assert_eq!(
+            decoded.channel_dropped_operations,
+            batch.channel_dropped_operations
+        );
+        assert_eq!(decoded.paused, batch.paused);
+        assert_eq!(decoded.footer, batch.footer);
+        assert!(decoded.records.is_empty());
+    }
+
+    #[kani::proof]
+    fn verify_batch_encode_decode_single_record_roundtrip() {
+        let op_raw: u64 = kani::any();
+        kani::assume((1..=4).contains(&op_raw));
+        let frame_count: usize = kani::any();
+        kani::assume(frame_count <= MAX_FRAMES);
+        let stack_status: u64 = kani::any();
+        kani::assume(stack_status <= 4);
+
+        let batch = Batch {
+            sequence: kani::any(),
+            produced: kani::any(),
+            producer_dropped: kani::any(),
+            channel_dropped_operations: kani::any(),
+            paused: kani::any(),
+            footer: kani::any(),
+            records: vec![Allocation {
+                pid: u64::from(kani::any::<u32>()),
+                process_epoch: kani::any(),
+                sequence: kani::any(),
+                timestamp_ns: kani::any(),
+                tid: u64::from(kani::any::<u32>()),
+                operation: Operation::from_u64(op_raw).unwrap(),
+                operation_id: kani::any(),
+                old_address: kani::any(),
+                address: kani::any(),
+                requested_bytes: kani::any(),
+                retires_old: kani::any(),
+                stack_status,
+                frame_count,
+                frames: [0; MAX_FRAMES],
+            }],
+        };
+        let packet = batch.encode();
+        let decoded = Batch::decode(&packet).expect("valid single-record Batch must decode");
+        assert_eq!(decoded.sequence, batch.sequence);
+        assert_eq!(decoded.footer, batch.footer);
+        assert_eq!(decoded.records.len(), 1);
+        assert_eq!(decoded.records[0].operation, batch.records[0].operation);
+        assert_eq!(decoded.records[0].sequence, batch.records[0].sequence);
+    }
+
+    #[kani::proof]
+    fn verify_batch_decode_handles_arbitrary_header() {
+        let header: [u8; 64] = kani::any();
+        let packet = Packet(header.to_vec());
+        if let Some(decoded) = Batch::decode(&packet) {
+            assert_eq!(decoded.records.len(), 0);
+        }
     }
 }

@@ -82,19 +82,6 @@ export MPERF_DR_CLIENT=deps/bundles/miniperf-dynamorio-*/libdr_roofline.so
 
 Any QEMU user-mode binary whose `--help` lists `-plugin` also works. Distribution packages often build QEMU without plugin support, which is why miniperf pins its own.
 
-### Optional: the Clang instrumentation pass
-
-The compiler Roofline backend instruments source loops at build time. It needs LLVM 19 or 20 with CMake:
-
-```sh
-cmake -S utils/clang_plugin -B target/clang_plugin -GNinja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DLLVM_DIR=/path/to/llvm/lib/cmake/llvm
-cmake --build target/clang_plugin
-```
-
-See [Roofline](scenario-roofline.md) for how to compile a program with it.
-
 ## Check the installation
 
 ```sh

@@ -592,7 +592,9 @@ extern "C" fn plugin_exit(_id: PluginId, _userdata: *mut c_void) {
             instructions: RETIRED_INSTRUCTIONS.load(Ordering::Relaxed),
             child_process_seen: CHILD_PROCESS_SEEN.load(Ordering::Relaxed),
         };
-        artifacts::write_counts(path, &counters);
+        if let Err(err) = artifacts::write_counts(path, &counters) {
+            eprintln!("miniperf qemu-roofline: failed to write counts: {err}");
+        }
         let cache = CACHE_MODEL.get().map(|cache| {
             let cache = cache.lock().unwrap();
             CacheDescription {
@@ -601,17 +603,21 @@ extern "C" fn plugin_exit(_id: PluginId, _userdata: *mut c_void) {
                 associativity: cache.associativity(),
             }
         });
-        artifacts::write_cfg(
+        if let Err(err) = artifacts::write_cfg(
             &path.with_extension("cfg"),
             cache,
             IMAGE.get().copied(),
             &DYNAMIC_CFG.lock().unwrap(),
-        );
+        ) {
+            eprintln!("miniperf qemu-roofline: failed to write cfg: {err}");
+        }
         if let Some(analysis) = MEMORY_ANALYSIS.get() {
-            artifacts::write_memory(
+            if let Err(err) = artifacts::write_memory(
                 &path.with_extension("memory.json"),
                 &analysis.lock().unwrap().artifact(),
-            );
+            ) {
+                eprintln!("miniperf qemu-roofline: failed to write memory artifact: {err}");
+            }
         }
     }
 

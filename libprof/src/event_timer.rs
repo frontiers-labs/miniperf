@@ -797,40 +797,16 @@ mod backend {
         }
     }
 
-    fn sign_extend_counter(value: u64, width: u16) -> i64 {
-        if width == 0 || width >= 64 {
-            value as i64
-        } else {
-            ((value << (64 - width)) as i64) >> (64 - width)
-        }
-    }
-
     fn metadata_counter_value(offset: i64, raw: u64, width: u16) -> u64 {
-        offset.wrapping_add(sign_extend_counter(raw, width)) as u64
+        pmu_data::perf_math::metadata_counter_value(offset, raw, width)
     }
 
     fn perf_time_delta(cycles: u64, shift: u16, mult: u32, offset: u64) -> u64 {
-        let quotient = if shift >= 64 { 0 } else { cycles >> shift };
-        let mask = if shift == 0 {
-            0
-        } else if shift >= 64 {
-            u64::MAX
-        } else {
-            (1_u64 << shift) - 1
-        };
-        let remainder = cycles & mask;
-        let fractional = if shift >= 64 {
-            0
-        } else {
-            remainder.wrapping_mul(u64::from(mult)) >> shift
-        };
-        offset
-            .wrapping_add(quotient.wrapping_mul(u64::from(mult)))
-            .wrapping_add(fractional)
+        pmu_data::perf_math::perf_time_delta(cycles, shift, mult, offset)
     }
 
     fn normalize_short_time(cycles: u64, time_cycles: u64, time_mask: u64) -> u64 {
-        time_cycles.wrapping_add(cycles.wrapping_sub(time_cycles) & time_mask)
+        pmu_data::perf_math::normalize_short_time(cycles, time_cycles, time_mask)
     }
 
     #[cfg(target_arch = "x86_64")]

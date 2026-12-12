@@ -123,10 +123,13 @@ impl GlobalFilter {
         }
     }
 
-    /// Identity of everything except the time range, so those views recompute
-    /// on thread/module/symbol changes but not while brushing.
-    pub fn spatial_key(&self) -> u64 {
+    /// Identity of the active session plus everything in the filter except the
+    /// time range, so spatial views recompute on session or thread/module/symbol
+    /// changes without re-running while brushing, and an in-flight task from a
+    /// prior session cannot collide with a newly loaded one.
+    pub fn spatial_key(&self, session_generation: u64) -> u64 {
         let mut hasher = DefaultHasher::new();
+        session_generation.hash(&mut hasher);
         self.disabled_threads.hash(&mut hasher);
         self.disabled_modules.hash(&mut hasher);
         self.symbol.hash(&mut hasher);

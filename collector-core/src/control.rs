@@ -1,14 +1,37 @@
-use shmem::proc_channel::{Receiver, Sender};
+use std::borrow::Cow;
+
+use shmem::proc_channel::{Receiver, Sendable, Sender};
 
 /// Live collector statistics published to a local miniperf over the optional
 /// shared-memory control channel. Remote ranks run file-only.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CollectorStats {
     pub pid: u32,
     pub events: u64,
     pub dropped: u64,
     pub timestamp: u64,
+}
+
+impl Sendable for CollectorStats {
+    fn as_raw_bytes(&self) -> Cow<'_, [u8]> {
+        let mut bytes = Vec::with_capacity(28);
+        bytes.extend_from_slice(&self.pid.to_le_bytes());
+        bytes.extend_from_slice(&self.events.to_le_bytes());
+        bytes.extend_from_slice(&self.dropped.to_le_bytes());
+        bytes.extend_from_slice(&self.timestamp.to_le_bytes());
+        Cow::Owned(bytes)
+    }
+
+    fn from_raw_bytes(bytes: Vec<u8>) -> Option<Self> {
+        let bytes: [u8; 28] = bytes.try_into().ok()?;
+        Some(Self {
+            pid: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
+            events: u64::from_le_bytes(bytes[4..12].try_into().ok()?),
+            dropped: u64::from_le_bytes(bytes[12..20].try_into().ok()?),
+            timestamp: u64::from_le_bytes(bytes[20..28].try_into().ok()?),
+        })
+    }
 }
 
 #[repr(C)]
@@ -17,6 +40,29 @@ pub enum ControlCommand {
     Pause = 1,
     Resume = 2,
     Flush = 3,
+}
+
+impl Sendable for ControlCommand {
+    fn as_raw_bytes(&self) -> Cow<'_, [u8]> {
+        let tag = match self {
+            Self::Pause => 1u8,
+            Self::Resume => 2u8,
+            Self::Flush => 3u8,
+        };
+        Cow::Owned(vec![tag])
+    }
+
+    fn from_raw_bytes(bytes: Vec<u8>) -> Option<Self> {
+        if bytes.len() != 1 {
+            return None;
+        }
+        match bytes[0] {
+            1 => Some(Self::Pause),
+            2 => Some(Self::Resume),
+            3 => Some(Self::Flush),
+            _ => None,
+        }
+    }
 }
 
 const STATS_CHANNEL_BYTES: usize = 64 * 1024;
@@ -41,11 +87,8 @@ impl ControlPlane {
         let _ = self.stats.send_sync(&stats);
     }
 
-    pub fn poll_command(&self) -> Option<ControlCommand> {
-        if self.commands.empty() {
-            return None;
-        }
-        self.commands.recv_sync()
+    pub fn poll_command(&mut self) -> Option<ControlCommand> {
+        self.commands.try_recv()
     }
 
     pub fn close(&self) {
@@ -67,14 +110,10 @@ impl ControlClient {
         })
     }
 
-    pub fn latest_stats(&self) -> Option<CollectorStats> {
+    pub fn latest_stats(&mut self) -> Option<CollectorStats> {
         let mut latest = None;
-        while !self.stats.empty() {
-            if let Some(stats) = self.stats.recv_sync() {
-                latest = Some(stats);
-            } else {
-                break;
-            }
+        while let Some(stats) = self.stats.try_recv() {
+            latest = Some(stats);
         }
         latest
     }
