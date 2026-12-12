@@ -56,6 +56,14 @@ impl SegmentWriter {
         }
     }
 
+    /// Write and close one segment. Empty tables leave no file.
+    pub fn write_once(dir: &Path, table: &str, pid: Option<u32>, batch: RecordBatch) -> Result<()> {
+        let mut writer = Self::new(dir, table, pid, batch.schema());
+        writer.write(&batch)?;
+        writer.finish()?;
+        Ok(())
+    }
+
     pub fn with_segment_bytes(mut self, max_bytes: u64) -> Self {
         self.max_bytes = max_bytes;
         self

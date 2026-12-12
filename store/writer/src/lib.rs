@@ -13,9 +13,11 @@ pub use hash::{stack_hash, string_hash, xxh3};
 pub use interner::StringInterner;
 pub use recover::{RecoveryReport, recover_session};
 pub use tables::{
-    ClockAnchorRows, ClockSyncRows, DeviceClockRows, EventKind, EventMetaRows, EventRows,
-    MemSampleRawRows, ModuleRows, PayloadRows, SampleRawRows, SampleRows, StackRows, StringRows,
-    fit_device_clock,
+    ClockAnchorRow, ClockAnchorRows, ClockSyncRow, ClockSyncRows, DeviceClockRow, DeviceClockRows,
+    EventKind, EventMetaRow, EventMetaRows, EventRow, EventRows, MemSampleRawRow, MemSampleRawRows,
+    MetricRow, MetricRows, ModuleRow, ModuleRows, PayloadRow, PayloadRows, ProcessRow, ProcessRows,
+    ResourceRow, ResourceRows, SampleRawRow, SampleRawRows, SampleRow, SampleRows, StackRow,
+    StackRows, StringRow, StringRows, fit_device_clock,
 };
 pub use writer::{SegmentWriter, write_table};
 

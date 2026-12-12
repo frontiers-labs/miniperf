@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 use store::arrow::array::{Array, BinaryArray, Int64Array, ListArray, UInt32Array, UInt64Array};
 use store::arrow::record_batch::RecordBatch;
 use store::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use store::{SampleRows, SegmentWriter, StackRows};
+use store::{SampleRow, SampleRows, SegmentWriter, StackRow, StackRows};
 use tokio::{fs::File, io::AsyncWriteExt};
 
 use crate::utils;
@@ -330,8 +330,10 @@ impl Stacks {
     fn intern(&mut self, frames: &[u64]) -> u64 {
         let stack_id = store::stack_hash(frames);
         if self.seen.insert(stack_id) {
-            self.rows.stack_id.push(stack_id);
-            self.rows.frames.push(frames.to_vec());
+            self.rows.append(StackRow {
+                stack_id,
+                frames: frames.to_vec(),
+            });
         }
         stack_id
     }
@@ -482,17 +484,19 @@ pub(crate) async fn process(
                 let frames = unwinder.resolve(&sample.stack());
                 let frames = merge_lbr_stack(frames, sample.lbr_callchain);
                 let stack_id = stacks.intern(&frames);
-                samples.timestamp.push(sample.timestamp);
-                samples.pid.push(sample.pid);
-                samples.tid.push(sample.tid);
-                samples.cpu.push(sample.cpu);
-                samples.group_id.push(sample.group_id);
-                samples.event_id.push(sample.event_id);
-                samples.value.push(sample.value);
-                samples.time_enabled.push(sample.time_enabled);
-                samples.time_running.push(sample.time_running);
-                samples.ip.push(sample.ip);
-                samples.stack_id.push(stack_id);
+                samples.append(SampleRow {
+                    timestamp: sample.timestamp,
+                    pid: sample.pid,
+                    tid: sample.tid,
+                    cpu: sample.cpu,
+                    group_id: sample.group_id,
+                    event_id: sample.event_id,
+                    value: sample.value,
+                    time_enabled: sample.time_enabled,
+                    time_running: sample.time_running,
+                    ip: sample.ip,
+                    stack_id,
+                });
                 if samples.len() >= BATCH_ROWS {
                     samples_writer.write(&samples.to_batch()?)?;
                 }

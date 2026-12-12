@@ -7,6 +7,9 @@ CONSTANTS
     BufCap,     \* Maximum allocation records per buffer
     MaxAllocs   \* Maximum allocations attempted per producer
 
+\* A full producer slot must be able to submit while no buffer is free.
+ASSUME MaxAllocs > BufCap /\ NumBufs <= Cardinality(Producers)
+
 VARIABLES
     \* Dekker shutdown protocol state
     accepting,          \* AtomicBool: true while accepting new records
@@ -30,7 +33,7 @@ VARIABLES
     delivered,          \* records successfully sent over shmem channel
 
     \* Thread program counters
-    prod_pc,            \* [Producers -> {"idle", "entered", "writing", "done"}]
+    prod_pc,            \* [Producers -> {"idle", "entered", "writing", "acquiring", "done"}]
     prod_attempts,      \* [Producers -> 0..MaxAllocs]
     shutdown_pc,        \* "running" | "closing_accept" | "flushing" | "joined"
     writer_pc           \* "running" | "processing" | "done"
@@ -58,7 +61,7 @@ SlotBufSet == { slot_buf[p] : p \in { q \in Producers : slot_buf[q] # 0 } }
 
 WriterBufSet == IF writer_buf = 0 THEN {} ELSE { writer_buf }
 
-WritingProducers == Cardinality({ p \in Producers : prod_pc[p] = "writing" })
+WritingProducers == Cardinality({ p \in Producers : prod_pc[p] \in {"writing", "acquiring"} })
 
 InFlightAllocs ==
     WritingProducers + SumBufs(SlotBufSet) + SumBufs(SeqToSet(full_queue)) + SumBufs(WriterBufSet)
@@ -115,35 +118,48 @@ ProdCheckAccepting(p) ==
            shutdown_pc, writer_pc
        >>
 
-\* Producer step 3: record allocation (paused, buffered, swap+buffer, or drop) and leave guard.
-ProdWriteAndLeave(p) ==
-    /\ prod_pc[p] = "writing"
+Leave(p) ==
     /\ active_producers' = active_producers - 1
     /\ prod_pc' = [prod_pc EXCEPT ![p] = IF prod_attempts[p] = MaxAllocs THEN "done" ELSE "idle"]
+
+\* Submit and acquire lock the pool separately. A writer can recycle a
+\* buffer or another producer can claim it between those operations.
+ProdWrite(p) ==
+    /\ prod_pc[p] = "writing"
     /\ IF paused THEN
+           /\ Leave(p)
            /\ paused_count' = paused_count + 1
-           /\ UNCHANGED <<free_pool, full_queue, slot_buf, buf_count, producer_dropped>>
+           /\ UNCHANGED <<full_queue, slot_buf, buf_count>>
        ELSE IF slot_buf[p] # 0 /\ buf_count[slot_buf[p]] < BufCap THEN
+           /\ Leave(p)
            /\ buf_count' = [buf_count EXCEPT ![slot_buf[p]] = @ + 1]
-           /\ UNCHANGED <<free_pool, full_queue, slot_buf, producer_dropped, paused_count>>
+           /\ UNCHANGED <<full_queue, slot_buf, paused_count>>
        ELSE
-           \* Need to submit full slot buffer (if any) and acquire a fresh one.
-           LET submitted_q == IF slot_buf[p] # 0 THEN Append(full_queue, slot_buf[p]) ELSE full_queue
-           IN IF free_pool # {} THEN
-                  LET b == CHOOSE x \in free_pool : TRUE
-                  IN /\ full_queue' = submitted_q
-                     /\ free_pool' = free_pool \ {b}
-                     /\ slot_buf' = [slot_buf EXCEPT ![p] = b]
-                     /\ buf_count' = [buf_count EXCEPT ![b] = 1]
-                     /\ UNCHANGED <<producer_dropped, paused_count>>
-              ELSE
-                  /\ full_queue' = submitted_q
-                  /\ slot_buf' = [slot_buf EXCEPT ![p] = 0]
-                  /\ producer_dropped' = producer_dropped + 1
-                  /\ UNCHANGED <<free_pool, buf_count, paused_count>>
+           /\ full_queue' = IF slot_buf[p] # 0 THEN Append(full_queue, slot_buf[p]) ELSE full_queue
+           /\ slot_buf' = [slot_buf EXCEPT ![p] = 0]
+           /\ prod_pc' = [prod_pc EXCEPT ![p] = "acquiring"]
+           /\ UNCHANGED <<active_producers, buf_count, paused_count>>
     /\ UNCHANGED <<
-           accepting, paused, queue_closed, writer_buf,
-           produced, channel_dropped, delivered,
+           accepting, paused, free_pool, queue_closed, writer_buf,
+           produced, producer_dropped, channel_dropped, delivered,
+           prod_attempts, shutdown_pc, writer_pc
+       >>
+
+ProdAcquire(p) ==
+    /\ prod_pc[p] = "acquiring"
+    /\ Leave(p)
+    /\ IF free_pool = {} THEN
+           /\ producer_dropped' = producer_dropped + 1
+           /\ UNCHANGED <<free_pool, slot_buf, buf_count>>
+       ELSE
+           LET b == CHOOSE x \in free_pool : TRUE
+           IN /\ free_pool' = free_pool \ {b}
+              /\ slot_buf' = [slot_buf EXCEPT ![p] = b]
+              /\ buf_count' = [buf_count EXCEPT ![b] = 1]
+              /\ UNCHANGED producer_dropped
+    /\ UNCHANGED <<
+           accepting, paused, full_queue, queue_closed, writer_buf,
+           produced, paused_count, channel_dropped, delivered,
            prod_attempts, shutdown_pc, writer_pc
        >>
 
@@ -244,7 +260,7 @@ Done ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ \E p \in Producers : ProdEnter(p) \/ ProdCheckAccepting(p) \/ ProdWriteAndLeave(p)
+    \/ \E p \in Producers : ProdEnter(p) \/ ProdCheckAccepting(p) \/ ProdWrite(p) \/ ProdAcquire(p)
     \/ TogglePause
     \/ ShutdownBegin
     \/ ShutdownFlushAndClose
@@ -255,7 +271,7 @@ Next ==
 
 Fairness ==
     /\ \A p \in Producers :
-           WF_vars(ProdCheckAccepting(p)) /\ WF_vars(ProdWriteAndLeave(p))
+           WF_vars(ProdCheckAccepting(p)) /\ WF_vars(ProdWrite(p)) /\ WF_vars(ProdAcquire(p))
     /\ WF_vars(ShutdownBegin)
     /\ WF_vars(ShutdownFlushAndClose)
     /\ WF_vars(ShutdownJoin)
@@ -287,7 +303,7 @@ AllocationConservation ==
 
 \* Safety 3: Dekker handshake prevents any producer from writing after queue closes.
 DekkerNoPostCloseWrite ==
-    queue_closed => \A p \in Producers : prod_pc[p] # "writing"
+    queue_closed => WritingProducers = 0
 
 \* Safety 4: After shutdown joins the writer, all buffers are free and zero allocations are in flight.
 FinalAccountingExact ==
