@@ -34,4 +34,15 @@ assert_sql "${dir}" "
          MAX(total_value) FILTER (WHERE name = 'check_counter') = 2016 AS counter_values_exact,
          MAX(total_ns) FILTER (WHERE name = 'check_span')       > 0    AS spans_have_duration
   FROM custom_events"
+assert_sql "${dir}" '
+  SELECT count(*) = 256 AND count(DISTINCT e.instance) = 256 AS unique_events,
+         count(DISTINCT b.instance) = 64 AS matched_ends,
+         list(e.value ORDER BY e.timestamp) FILTER (WHERE e.type = 2)
+           = range(64) AS instant_values,
+         list(e.value ORDER BY e.timestamp) FILTER (WHERE e.type = 3)
+           = range(64) AS counter_values
+  FROM events e
+  LEFT JOIN events b ON e.type = 1 AND b.type = 0 AND e.flow_id = b.instance
+    AND e.pid = b.pid AND e.tid = b.tid AND e.event_id = b.event_id
+    AND e.timestamp >= b.timestamp'
 note "the shipped tracing API recorded spans, counters and instants"

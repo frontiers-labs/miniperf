@@ -67,11 +67,8 @@ struct Worker {
     events_writer: SegmentWriter,
     payloads: PayloadRows,
     payload_seen: HashSet<u64>,
-    payloads_writer: SegmentWriter,
     modules: HashSet<ProcMapEntry>,
-    modules_writer: SegmentWriter,
     clock: ClockAnchorRows,
-    clock_writer: SegmentWriter,
     resources: Vec<libprof::ResourceSample>,
     resources_writer: SegmentWriter,
     resources_flushed: std::time::Instant,
@@ -103,11 +100,8 @@ impl Worker {
             events_writer: SegmentWriter::new(dir, "events", None, EventRows::schema()),
             payloads: PayloadRows::default(),
             payload_seen: HashSet::new(),
-            payloads_writer: SegmentWriter::new(dir, "payloads", None, PayloadRows::schema()),
             modules: HashSet::new(),
-            modules_writer: SegmentWriter::new(dir, "modules", None, ModuleRows::schema()),
             clock,
-            clock_writer: SegmentWriter::new(dir, "clock", None, ClockAnchorRows::schema()),
             resources: Vec::new(),
             // Roll small segments so a crash loses at most the open one: a
             // recording that dies still explains what the machine was doing.
@@ -327,19 +321,13 @@ impl Worker {
             modules.offset.push(entry.offset as u64);
         }
         self.clock.push("end");
+        let write = |table: &str, batch: anyhow::Result<_>| {
+            SegmentWriter::write_once(&self.directory, table, None, batch?)
+        };
         let steps = [
-            (
-                "payloads",
-                write_all(self.payloads.to_batch(), &mut self.payloads_writer),
-            ),
-            (
-                "modules",
-                write_all(modules.to_batch(), &mut self.modules_writer),
-            ),
-            (
-                "clock",
-                write_all(self.clock.to_batch(), &mut self.clock_writer),
-            ),
+            ("payloads", write("payloads", self.payloads.to_batch())),
+            ("modules", write("modules", modules.to_batch())),
+            ("clock", write("clock", self.clock.to_batch())),
             ("samples_raw", self.samples_writer.finish().map(|_| ())),
             (
                 "mem_samples_raw",
@@ -350,10 +338,7 @@ impl Worker {
                 "resource_samples",
                 self.resources_writer.finish().map(|_| ()),
             ),
-            (
-                "process_samples",
-                write_table(&self.directory, "process_samples", processes),
-            ),
+            ("process_samples", write("process_samples", processes)),
             ("strings", self.interner.lock().unwrap().finish()),
         ];
         for (name, result) in steps {
@@ -363,41 +348,12 @@ impl Worker {
         }
         for (group, batch) in metrics {
             let table = format!("{group}_metrics");
-            if let Err(err) = write_table(&self.directory, &table, batch) {
+            if let Err(err) = write(&table, batch) {
                 eprintln!("failed to write {table}: {err:#}");
             }
         }
         allocation_result.map(|_| ())
     }
-}
-
-/// Write one complete table and close it. An empty batch writes nothing, so a
-/// table only exists when the source that fills it actually ran.
-fn write_table(
-    directory: &Path,
-    table: &str,
-    batch: anyhow::Result<store::arrow::record_batch::RecordBatch>,
-) -> anyhow::Result<()> {
-    let batch = batch?;
-    if batch.num_rows() == 0 {
-        return Ok(());
-    }
-    let mut writer = SegmentWriter::new(directory, table, None, batch.schema());
-    writer.write(&batch)?;
-    writer.finish()?;
-    Ok(())
-}
-
-fn write_all(
-    batch: anyhow::Result<store::arrow::record_batch::RecordBatch>,
-    writer: &mut SegmentWriter,
-) -> anyhow::Result<()> {
-    let batch = batch?;
-    if batch.num_rows() > 0 {
-        writer.write(&batch)?;
-    }
-    writer.finish()?;
-    Ok(())
 }
 
 impl EventDispatcher {

@@ -19,15 +19,7 @@ use shmem::allocation::{
 };
 use shmem::proc_channel::Sender;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum TraceKind {
-    Begin = 0,
-    End = 1,
-    Instant = 2,
-    Counter = 3,
-    Loss = 4,
-}
+pub use store::EventKind as TraceKind;
 
 /// Fixed-size wire record producers append to thread buffers; a frame list
 /// of `nframes` u64s follows when stack capture is on.
@@ -539,10 +531,7 @@ fn writer_loop(collector: Arc<Collector>, dir: PathBuf, queue: Arc<BufferQueue>)
     let mut events = EventRows::default();
     let mut events_writer = SegmentWriter::new(&dir, "events", Some(pid), EventRows::schema());
     let mut meta = EventMetaRows::default();
-    let mut meta_writer =
-        SegmentWriter::new(&dir, "event_meta", Some(pid), EventMetaRows::schema());
     let mut stacks = StackRows::default();
-    let mut stacks_writer = SegmentWriter::new(&dir, "stacks", Some(pid), StackRows::schema());
     let mut stacks_seen = HashSet::new();
     let mut clock = ClockAnchorRows::default();
     clock.push("start");
@@ -690,79 +679,34 @@ fn writer_loop(collector: Arc<Collector>, dir: PathBuf, queue: Arc<BufferQueue>)
     flush(&mut events, &mut events_writer);
     clock.push("end");
     let mut registry = collector.registry.lock().unwrap();
+    let write = |table: &str, batch: anyhow::Result<_>| {
+        SegmentWriter::write_once(&dir, table, Some(pid), batch?)
+    };
     let steps = [
         ("events", events_writer.finish().map(|_| ())),
-        (
-            "event_meta",
-            meta.to_batch().and_then(|batch| {
-                if batch.num_rows() > 0 {
-                    meta_writer.write(&batch)?;
-                }
-                meta_writer.finish().map(|_| ())
-            }),
-        ),
-        (
-            "stacks",
-            stacks.to_batch().and_then(|batch| {
-                if batch.num_rows() > 0 {
-                    stacks_writer.write(&batch)?;
-                }
-                stacks_writer.finish().map(|_| ())
-            }),
-        ),
-        (
-            "payloads",
-            registry.payloads.to_batch().and_then(|batch| {
-                let mut writer =
-                    SegmentWriter::new(&dir, "payloads", Some(pid), PayloadRows::schema());
-                if batch.num_rows() > 0 {
-                    writer.write(&batch)?;
-                }
-                writer.finish().map(|_| ())
-            }),
-        ),
+        ("event_meta", write("event_meta", meta.to_batch())),
+        ("stacks", write("stacks", stacks.to_batch())),
+        ("payloads", write("payloads", registry.payloads.to_batch())),
         ("strings", registry.interner.finish()),
+        ("clock", write("clock", clock.to_batch())),
         (
-            "clock",
-            clock.to_batch().and_then(|batch| {
-                let mut writer =
-                    SegmentWriter::new(&dir, "clock", Some(pid), ClockAnchorRows::schema());
-                writer.write(&batch)?;
-                writer.finish().map(|_| ())
-            }),
+            "clock_sync",
+            write(
+                "clock_sync",
+                collector.clock_sync.lock().unwrap().to_batch(),
+            ),
+        ),
+        (
+            "device_clock",
+            write(
+                "device_clock",
+                collector.device_clock.lock().unwrap().to_batch(),
+            ),
         ),
     ];
     for (name, result) in steps {
         if let Err(err) = result {
             eprintln!("mperf-collector: failed to write {name}: {err:#}");
-        }
-    }
-    {
-        let mut sync = collector.clock_sync.lock().unwrap();
-        if !sync.is_empty() {
-            let result = sync.to_batch().and_then(|batch| {
-                let mut writer =
-                    SegmentWriter::new(&dir, "clock_sync", Some(pid), ClockSyncRows::schema());
-                writer.write(&batch)?;
-                writer.finish().map(|_| ())
-            });
-            if let Err(err) = result {
-                eprintln!("mperf-collector: failed to write clock_sync: {err:#}");
-            }
-        }
-    }
-    {
-        let mut pairs = collector.device_clock.lock().unwrap();
-        if !pairs.is_empty() {
-            let result = pairs.to_batch().and_then(|batch| {
-                let mut writer =
-                    SegmentWriter::new(&dir, "device_clock", Some(pid), DeviceClockRows::schema());
-                writer.write(&batch)?;
-                writer.finish().map(|_| ())
-            });
-            if let Err(err) = result {
-                eprintln!("mperf-collector: failed to write device_clock: {err:#}");
-            }
         }
     }
     write_process_metadata(&dir, pid, &collector);
