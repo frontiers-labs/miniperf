@@ -18,4 +18,12 @@ assert_sql "${dir}" "
          SUM(pmu_cycles) / SUM(time_running) BETWEEN 0.2 AND 8.0     AS clock_plausible
   FROM pmu_counters"
 assert_sql "${dir}" "SELECT COUNT(*) > 0 AS has_hotspots FROM hotspots"
+assert_sql "${dir}" "
+  SELECT COUNT(*) > 0 AS sampled,
+         COUNT(*) FILTER (WHERE s.time_running > s.time_enabled) = 0 AS valid_duty,
+         COUNT(*) FILTER (WHERE k.stack_id IS NULL) = 0 AS stacks_resolve,
+         COUNT(*) FILTER (WHERE e.id IS NULL) = 0 AS counters_resolve
+  FROM samples s
+  LEFT JOIN stacks k ON k.stack_id = s.stack_id
+  LEFT JOIN strings e ON e.id = s.event_id"
 note "snapshot recording carries hardware counters"

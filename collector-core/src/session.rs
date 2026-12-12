@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::sync::atomic::AtomicI64;
 
 use store::{
-    ClockAnchorRows, ClockSyncRows, DeviceClockRows, EventMetaRows, EventRows, PayloadRows,
-    SegmentWriter, StackRows, StringInterner, stack_hash, xxh3,
+    ClockAnchorRows, ClockSyncRow, ClockSyncRows, DeviceClockRow, DeviceClockRows, EventMetaRow,
+    EventMetaRows, EventRow, EventRows, PayloadRow, PayloadRows, SegmentWriter, StackRow,
+    StackRows, StringInterner, stack_hash, xxh3,
 };
 
 use crate::buffer::{Buffer, BufferQueue};
@@ -306,12 +307,14 @@ impl Collector {
             let name_id = registry.interner.intern(name);
             let function_id = registry.interner.intern(function);
             let file_id = registry.interner.intern(file);
-            registry.payloads.event_id.push(event_id);
-            registry.payloads.name_id.push(name_id);
-            registry.payloads.function_id.push(function_id);
-            registry.payloads.file_id.push(file_id);
-            registry.payloads.line.push(line);
-            registry.payloads.column.push(column);
+            registry.payloads.append(PayloadRow {
+                event_id,
+                name_id,
+                function_id,
+                file_id,
+                line,
+                column,
+            });
         }
         HandleData {
             event_id,
@@ -453,10 +456,12 @@ impl Collector {
         host_after_ns: i64,
     ) {
         let mut rows = self.device_clock.lock().unwrap();
-        rows.device.push(device.to_owned());
-        rows.host_before_ns.push(host_before_ns);
-        rows.device_ns.push(device_ns);
-        rows.host_after_ns.push(host_after_ns);
+        rows.append(DeviceClockRow {
+            device: device.to_owned(),
+            host_before_ns,
+            device_ns,
+            host_after_ns,
+        });
     }
 
     /// Record one cross-node clock-offset measurement.
@@ -469,11 +474,13 @@ impl Collector {
         uncertainty_ns: i64,
     ) {
         let mut rows = self.clock_sync.lock().unwrap();
-        rows.peer.push(peer);
-        rows.phase.push(phase.to_owned());
-        rows.local_ns.push(local_ns);
-        rows.peer_ns.push(peer_ns);
-        rows.uncertainty_ns.push(uncertainty_ns);
+        rows.append(ClockSyncRow {
+            peer,
+            phase: phase.to_owned(),
+            local_ns,
+            peer_ns,
+            uncertainty_ns,
+        });
     }
 
     // TLS destructors may allocate after the per-thread cache was destroyed.
@@ -593,28 +600,31 @@ fn writer_loop(collector: Arc<Collector>, dir: PathBuf, queue: Arc<BufferQueue>)
                 ));
                 offset += 8;
             }
-            events.timestamp.push(record.timestamp as i64);
-            events.event_id.push(record.event_id);
-            events.instance.push(record.instance);
-            events.parent_id.push(record.parent);
-            events.flow_id.push(record.flow);
-            events.kind.push(record.kind);
-            events.pid.push(pid);
-            events.tid.push(record.tid);
-            events.value.push(record.value);
+            events.append(EventRow {
+                timestamp: record.timestamp as i64,
+                event_id: record.event_id,
+                instance: record.instance,
+                parent_id: record.parent,
+                flow_id: record.flow,
+                kind: record.kind,
+                pid,
+                tid: record.tid,
+                value: record.value,
+            });
             total_events += 1;
             if !frames.is_empty() {
                 let stack_id = stack_hash(&frames);
                 if stacks_seen.insert(stack_id) {
-                    stacks.stack_id.push(stack_id);
-                    stacks.frames.push(frames);
+                    stacks.append(StackRow { stack_id, frames });
                 }
-                meta.event_instance.push(record.instance);
-                meta.key_id.push(collector.stack_key_id);
-                meta.value_type.push(0);
-                meta.value_int.push(stack_id as i64);
-                meta.value_double.push(0.0);
-                meta.value_string_id.push(0);
+                meta.append(EventMetaRow {
+                    event_instance: record.instance,
+                    key_id: collector.stack_key_id,
+                    value_type: 0,
+                    value_int: stack_id as i64,
+                    value_double: 0.0,
+                    value_string_id: 0,
+                });
             }
         }
         if let Some(sender) = &mut allocation_sender {

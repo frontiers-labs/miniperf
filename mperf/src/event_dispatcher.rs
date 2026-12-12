@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use mperf_data::{Event, EventType, ProcMapEntry};
 use store::{
-    ClockAnchorRows, EventKind, EventRows, MemSampleRawRows, ModuleRows, PayloadRows,
-    SampleRawRows, SegmentWriter, StringInterner, xxh3,
+    ClockAnchorRows, EventKind, EventRow, EventRows, MemSampleRawRow, MemSampleRawRows, ModuleRow,
+    ModuleRows, PayloadRow, PayloadRows, SampleRawRow, SampleRawRows, SegmentWriter,
+    StringInterner, xxh3,
 };
 use thread_local::ThreadLocal;
 
@@ -132,31 +133,32 @@ impl Worker {
             _ => self.intern(&ty.to_string()),
         };
         let rows = &mut self.samples;
-        rows.timestamp.push(sample.time as i64);
-        rows.pid.push(sample.pid);
-        rows.tid.push(sample.tid);
-        rows.cpu.push(sample.cpu);
-        rows.group_id.push(sample.event_id as u64);
-        rows.event_id.push(event_id);
-        rows.value.push(sample.value as i64);
-        rows.time_enabled.push(sample.time_enabled);
-        rows.time_running.push(sample.time_running);
-        rows.ip.push(sample.ip);
-        rows.callchain.push(
-            std::iter::once(sample.ip)
-                .chain(sample.callstack.into_iter().filter(|ip| *ip != sample.ip))
-                .collect(),
-        );
-        rows.lbr_callchain.push(sample.lbr_callstack.into_vec());
         let (abi, mask, regs) = match sample.user_regs {
             Some(regs) => (regs.abi, regs.mask, regs.values),
             None => (0, 0, Vec::new()),
         };
-        rows.regs_abi.push(abi);
-        rows.regs_mask.push(mask);
-        rows.regs.push(regs);
+
         self.sample_bytes += sample.user_stack.len();
-        rows.user_stack.push(sample.user_stack);
+        rows.append(SampleRawRow {
+            timestamp: sample.time as i64,
+            pid: sample.pid,
+            tid: sample.tid,
+            cpu: sample.cpu,
+            group_id: sample.event_id as u64,
+            event_id,
+            value: sample.value as i64,
+            time_enabled: sample.time_enabled,
+            time_running: sample.time_running,
+            ip: sample.ip,
+            callchain: std::iter::once(sample.ip)
+                .chain(sample.callstack.into_iter().filter(|ip| *ip != sample.ip))
+                .collect(),
+            lbr_callchain: sample.lbr_callstack.into_vec(),
+            regs_abi: abi,
+            regs_mask: mask,
+            regs,
+            user_stack: sample.user_stack,
+        });
         if rows.len() >= BATCH_ROWS || self.sample_bytes >= BATCH_STACK_BYTES {
             self.flush_samples();
         }
@@ -164,29 +166,30 @@ impl Worker {
 
     fn consume_mem_sample(&mut self, sample: libprof::MemSample) {
         let rows = &mut self.mem_samples;
-        rows.timestamp.push(sample.time as i64);
-        rows.pid.push(sample.pid);
-        rows.tid.push(sample.tid);
-        rows.cpu.push(sample.cpu);
-        rows.ip.push(sample.ip);
-        rows.data_addr.push(sample.data_addr);
-        rows.latency.push(sample.latency);
-        rows.data_src.push(sample.data_src);
-        rows.callchain.push(
-            std::iter::once(sample.ip)
-                .chain(sample.callstack.into_iter().filter(|ip| *ip != sample.ip))
-                .collect(),
-        );
-        rows.lbr_callchain.push(sample.lbr_callstack.into_vec());
         let (abi, mask, regs) = match sample.user_regs {
             Some(regs) => (regs.abi, regs.mask, regs.values),
             None => (0, 0, Vec::new()),
         };
-        rows.regs_abi.push(abi);
-        rows.regs_mask.push(mask);
-        rows.regs.push(regs);
+
         self.mem_sample_bytes += sample.user_stack.len();
-        rows.user_stack.push(sample.user_stack);
+        rows.append(MemSampleRawRow {
+            timestamp: sample.time as i64,
+            pid: sample.pid,
+            tid: sample.tid,
+            cpu: sample.cpu,
+            ip: sample.ip,
+            data_addr: sample.data_addr,
+            latency: sample.latency,
+            data_src: sample.data_src,
+            callchain: std::iter::once(sample.ip)
+                .chain(sample.callstack.into_iter().filter(|ip| *ip != sample.ip))
+                .collect(),
+            lbr_callchain: sample.lbr_callstack.into_vec(),
+            regs_abi: abi,
+            regs_mask: mask,
+            regs,
+            user_stack: sample.user_stack,
+        });
         if rows.len() >= BATCH_ROWS || self.mem_sample_bytes >= BATCH_STACK_BYTES {
             self.flush_mem_samples();
         }
@@ -202,15 +205,18 @@ impl Worker {
             _ => (EventKind::Counter, self.intern(&event.ty.to_string())),
         };
         let rows = &mut self.events;
-        rows.timestamp.push(event.timestamp as i64);
-        rows.event_id.push(event_id);
-        rows.instance.push(event.unique_id);
-        rows.parent_id.push(event.parent_id);
-        rows.flow_id.push(event.correlation_id);
-        rows.kind.push(kind as u8);
-        rows.pid.push(event.process_id);
-        rows.tid.push(event.thread_id);
-        rows.value.push(event.value as i64);
+
+        rows.append(EventRow {
+            timestamp: event.timestamp as i64,
+            event_id,
+            instance: event.unique_id,
+            parent_id: event.parent_id,
+            flow_id: event.correlation_id,
+            kind: kind as u8,
+            pid: event.process_id,
+            tid: event.thread_id,
+            value: event.value as i64,
+        });
         if rows.len() >= BATCH_ROWS {
             self.flush_events();
         }
@@ -226,12 +232,14 @@ impl Worker {
         bytes[16..20].copy_from_slice(&location.line.to_le_bytes());
         let id = xxh3(&bytes);
         if self.payload_seen.insert(id) {
-            self.payloads.event_id.push(id);
-            self.payloads.name_id.push(location.function_name);
-            self.payloads.function_id.push(location.function_name);
-            self.payloads.file_id.push(location.file_name);
-            self.payloads.line.push(location.line);
-            self.payloads.column.push(0);
+            self.payloads.append(PayloadRow {
+                event_id: id,
+                name_id: location.function_name,
+                function_id: location.function_name,
+                file_id: location.file_name,
+                line: location.line,
+                column: 0,
+            });
         }
         id
     }
@@ -313,12 +321,14 @@ impl Worker {
         let metrics = metric_batches(&self.metrics);
         let mut modules = ModuleRows::default();
         for entry in std::mem::take(&mut self.modules) {
-            modules.pid.push(entry.pid);
-            modules.path.push(entry.filename);
-            modules.build_id.push(String::new());
-            modules.address.push(entry.address as u64);
-            modules.size.push(entry.size as u64);
-            modules.offset.push(entry.offset as u64);
+            modules.append(ModuleRow {
+                pid: entry.pid,
+                path: entry.filename,
+                build_id: String::new(),
+                address: entry.address as u64,
+                size: entry.size as u64,
+                offset: entry.offset as u64,
+            });
         }
         self.clock.push("end");
         let write = |table: &str, batch: anyhow::Result<_>| {

@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::hash::string_hash;
-use crate::tables::StringRows;
+use crate::tables::{StringRow, StringRows};
 use crate::writer::SegmentWriter;
 
 /// Deduplicating string dictionary. IDs are XXH3-64 of the string, so the same
@@ -28,8 +28,10 @@ impl StringInterner {
     pub fn intern(&mut self, value: &str) -> u64 {
         let id = string_hash(value);
         if self.seen.insert(id) {
-            self.rows.id.push(id);
-            self.rows.string.push(value.to_owned());
+            self.rows.append(StringRow {
+                id,
+                string: value.to_owned(),
+            });
         }
         id
     }
