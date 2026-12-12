@@ -44,16 +44,31 @@ pub struct DropEvent {
     pub total: usize,
 }
 
+enum Mode {
+    Create,
+    Attach,
+}
+
 struct Inner {
     // Semaphores live inside the shared-memory mapping and must be destroyed
     // before `shmem` unmaps the region (fields drop in declaration order).
     sem: platform::Semaphore,
     finish_sem: platform::Semaphore,
     shmem: platform::Shmem,
-    ptr: *mut (),
-    head: *mut usize,
-    tail: *mut usize,
-    dropped: *mut usize,
+    header: *const Header,
+    ring: Ring,
+}
+
+// The shared layout is two platform semaphores, three atomic words, then data.
+#[repr(C)]
+struct Header {
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    dropped: AtomicUsize,
+}
+
+struct Ring {
+    ptr: *mut u8,
     size: usize,
 }
 
@@ -108,97 +123,65 @@ impl Inner {
         format!("/mp_{:016x}_{suffix}", hasher.finish())
     }
 
-    fn data_offset() -> usize {
-        assert_eq!(
-            platform::Semaphore::required_size() % std::mem::align_of::<usize>(),
-            0
-        );
-        let metadata_size =
-            2 * platform::Semaphore::required_size() + 3 * std::mem::size_of::<usize>();
-        metadata_size.next_multiple_of(std::mem::align_of::<usize>())
+    fn header(&self) -> &Header {
+        // The mapping belongs to self and outlives every reference to its header.
+        unsafe { &*self.header }
     }
 
-    fn compute_size(data_size: usize) -> usize {
-        Self::data_offset() + data_size
-    }
-
-    fn new(shmem: platform::Shmem, data_size: usize, init: bool) -> Result<Self, Error> {
+    fn new(name: &str, data_size: usize, mode: Mode) -> Result<Self, Error> {
+        let stride = platform::Semaphore::required_size();
+        let size = 2 * stride + std::mem::size_of::<Header>() + data_size;
+        let shmem = match mode {
+            Mode::Create => platform::Shmem::create(name, size)?,
+            Mode::Attach => platform::Shmem::open(name, size)?,
+        };
+        let semaphore = match mode {
+            Mode::Create => platform::Semaphore::create,
+            Mode::Attach => platform::Semaphore::open,
+        };
         if !data_size.is_power_of_two() || data_size < 2 * std::mem::size_of::<usize>() {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "shared-memory ring capacity must be a power of two and hold one record",
             ));
         }
-
-        let sem_name = Self::semaphore_name(shmem.name(), 'r');
-        let finish_sem_name = Self::semaphore_name(shmem.name(), 'f');
-        let (sem, finish_sem) = if init {
-            let sem = platform::Semaphore::create(shmem.as_mut_ptr(), &sem_name)?;
-            let finish_sem = platform::Semaphore::create(
-                unsafe {
-                    shmem
-                        .as_mut_ptr()
-                        .byte_add(platform::Semaphore::required_size())
-                },
-                &finish_sem_name,
-            )?;
-            (sem, finish_sem)
-        } else {
-            let sem = platform::Semaphore::open(shmem.as_mut_ptr(), &sem_name)?;
-            let finish_sem = platform::Semaphore::open(
-                unsafe {
-                    shmem
-                        .as_mut_ptr()
-                        .byte_add(platform::Semaphore::required_size())
-                },
-                &finish_sem_name,
-            )?;
-            (sem, finish_sem)
+        let base = shmem.as_mut_ptr();
+        assert_eq!(stride % std::mem::align_of::<Header>(), 0);
+        let sem = semaphore(base, &Self::semaphore_name(name, 'r'))?;
+        let finish_sem = semaphore(
+            unsafe { base.byte_add(stride) },
+            &Self::semaphore_name(name, 'f'),
+        )?;
+        let header = unsafe { base.byte_add(2 * stride).cast::<Header>() };
+        let ring = Ring {
+            ptr: unsafe { header.add(1).cast() },
+            size: data_size,
         };
-
-        let sem_size = 2 * platform::Semaphore::required_size();
-        let ptr = unsafe { shmem.as_mut_ptr().byte_add(Self::data_offset()) };
-        let head = unsafe { shmem.as_mut_ptr().byte_add(sem_size).cast::<usize>() };
-        let tail = unsafe {
-            shmem
-                .as_mut_ptr()
-                .byte_add(sem_size + std::mem::size_of::<usize>())
-                .cast::<usize>()
-        };
-        let dropped = unsafe {
-            shmem
-                .as_mut_ptr()
-                .byte_add(sem_size + 2 * std::mem::size_of::<usize>())
-                .cast::<usize>()
-        };
-
-        // Attaching must not reset live channel state.
-        if init {
-            unsafe {
-                AtomicUsize::from_ptr(head).store(0, Ordering::Relaxed);
-                AtomicUsize::from_ptr(tail).store(0, Ordering::Relaxed);
-                AtomicUsize::from_ptr(dropped).store(0, Ordering::Relaxed);
-            }
-        }
-
-        Ok(Self {
+        let channel = Self {
             sem,
             finish_sem,
             shmem,
-            ptr,
-            head,
-            tail,
-            dropped,
-            size: data_size,
-        })
+            header,
+            ring,
+        };
+        // Attaching must not reset live channel state.
+        if let Mode::Create = mode {
+            let header = channel.header();
+            header.head.store(0, Ordering::Relaxed);
+            header.tail.store(0, Ordering::Relaxed);
+            header.dropped.store(0, Ordering::Relaxed);
+        }
+        Ok(channel)
     }
+}
 
+impl Ring {
     unsafe fn write_wrapped(&self, position: usize, bytes: &[u8]) {
         let (offset, first, second) = split_wrapped(position, bytes.len(), self.size);
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.byte_add(offset).cast(), first);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), first);
             if second > 0 {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr().add(first), self.ptr.cast(), second);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr().add(first), self.ptr, second);
             }
         }
     }
@@ -206,48 +189,26 @@ impl Inner {
     unsafe fn read_wrapped(&self, position: usize, bytes: &mut [u8]) {
         let (offset, first, second) = split_wrapped(position, bytes.len(), self.size);
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.ptr.byte_add(offset).cast(),
-                bytes.as_mut_ptr(),
-                first,
-            );
+            std::ptr::copy_nonoverlapping(self.ptr.add(offset), bytes.as_mut_ptr(), first);
             if second > 0 {
-                std::ptr::copy_nonoverlapping(
-                    self.ptr.cast(),
-                    bytes.as_mut_ptr().add(first),
-                    second,
-                );
+                std::ptr::copy_nonoverlapping(self.ptr, bytes.as_mut_ptr().add(first), second);
             }
         }
-    }
-
-    fn head(&self) -> &AtomicUsize {
-        unsafe { AtomicUsize::from_ptr(self.head) }
-    }
-
-    fn tail(&self) -> &AtomicUsize {
-        unsafe { AtomicUsize::from_ptr(self.tail) }
-    }
-
-    fn dropped(&self) -> &AtomicUsize {
-        unsafe { AtomicUsize::from_ptr(self.dropped) }
     }
 }
 
 impl<T: Sendable> Sender<T> {
     pub fn new(name: &str, data_size: usize) -> Result<Self, Error> {
-        let shmem = platform::Shmem::create(name, Inner::compute_size(data_size))?;
         Ok(Self {
-            inner: Inner::new(shmem, data_size, true)?,
+            inner: Inner::new(name, data_size, Mode::Create)?,
             closed: Cell::new(false),
             phantom: PhantomData,
         })
     }
 
     pub fn attach(name: &str, data_size: usize) -> Result<Self, Error> {
-        let shmem = platform::Shmem::open(name, Inner::compute_size(data_size))?;
         Ok(Self {
-            inner: Inner::new(shmem, data_size, false)?,
+            inner: Inner::new(name, data_size, Mode::Attach)?,
             closed: Cell::new(false),
             phantom: PhantomData,
         })
@@ -263,26 +224,28 @@ impl<T: Sendable> Sender<T> {
         if self.closed.get() {
             return Ok(());
         }
+        let header = self.inner.header();
+        let ring = &self.inner.ring;
         let data = object.as_raw_bytes();
         let word = std::mem::size_of::<usize>();
         let Some(record_len) = encoded_record_len(data.len()) else {
-            self.inner.dropped().fetch_add(1, Ordering::Relaxed);
+            header.dropped.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         };
-        let tail = self.inner.tail().load(Ordering::Relaxed);
-        let head = self.inner.head().load(Ordering::Acquire);
-        if !ring_can_fit(head, tail, self.inner.size, record_len) {
-            self.inner.dropped().fetch_add(1, Ordering::Relaxed);
+        let tail = header.tail.load(Ordering::Relaxed);
+        let head = header.head.load(Ordering::Acquire);
+        if !ring_can_fit(head, tail, ring.size, record_len) {
+            header.dropped.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
 
         unsafe {
-            self.inner.write_wrapped(tail, &data.len().to_ne_bytes());
-            self.inner.write_wrapped(tail.wrapping_add(word), &data);
+            ring.write_wrapped(tail, &data.len().to_ne_bytes());
+            ring.write_wrapped(tail.wrapping_add(word), &data);
         }
         // Publish only after the entire record is in shared memory.
-        self.inner
-            .tail()
+        header
+            .tail
             .store(tail.wrapping_add(record_len), Ordering::Release);
         self.inner.sem.post()
     }
@@ -297,7 +260,7 @@ impl<T: Sendable> Sender<T> {
     }
 
     pub fn dropped_count(&self) -> usize {
-        self.inner.dropped().load(Ordering::Relaxed)
+        self.inner.header().dropped.load(Ordering::Relaxed)
     }
 
     pub fn drop_event(&self) -> DropEvent {
@@ -315,17 +278,15 @@ impl<T: Sendable> Drop for Sender<T> {
 
 impl<T: Sendable> Receiver<T> {
     pub fn attach(name: &str, data_size: usize) -> Result<Self, Error> {
-        let shmem = platform::Shmem::open(name, Inner::compute_size(data_size))?;
         Ok(Self {
-            inner: Inner::new(shmem, data_size, false)?,
+            inner: Inner::new(name, data_size, Mode::Attach)?,
             phantom: PhantomData,
         })
     }
 
     pub fn new(name: &str, data_size: usize) -> Result<Self, Error> {
-        let shmem = platform::Shmem::create(name, Inner::compute_size(data_size))?;
         Ok(Self {
-            inner: Inner::new(shmem, data_size, true)?,
+            inner: Inner::new(name, data_size, Mode::Create)?,
             phantom: PhantomData,
         })
     }
@@ -345,8 +306,7 @@ impl<T: Sendable> Receiver<T> {
 
     pub fn recv_sync(&mut self) -> Option<T> {
         loop {
-            if let Some(msg) = self.read_one() {
-                let _ = self.inner.sem.try_wait();
+            if let Some(msg) = self.try_recv() {
                 return Some(msg);
             }
             if self.is_closed() {
@@ -364,8 +324,7 @@ impl<T: Sendable> Receiver<T> {
 
     pub async fn recv(&mut self) -> Option<T> {
         loop {
-            if let Some(msg) = self.read_one() {
-                let _ = self.inner.sem.try_wait();
+            if let Some(msg) = self.try_recv() {
                 return Some(msg);
             }
             if self.is_closed() {
@@ -399,11 +358,12 @@ impl<T: Sendable> Receiver<T> {
     }
 
     pub fn empty(&self) -> bool {
-        self.inner.head().load(Ordering::Relaxed) == self.inner.tail().load(Ordering::Acquire)
+        let header = self.inner.header();
+        header.head.load(Ordering::Relaxed) == header.tail.load(Ordering::Acquire)
     }
 
     pub fn dropped_count(&self) -> usize {
-        self.inner.dropped().load(Ordering::Relaxed)
+        self.inner.header().dropped.load(Ordering::Relaxed)
     }
 
     pub fn drop_event(&self) -> DropEvent {
@@ -413,22 +373,24 @@ impl<T: Sendable> Receiver<T> {
     }
 
     fn read_one(&mut self) -> Option<T> {
-        let head = self.inner.head().load(Ordering::Relaxed);
-        let tail = self.inner.tail().load(Ordering::Acquire);
+        let header = self.inner.header();
+        let ring = &self.inner.ring;
+        let head = header.head.load(Ordering::Relaxed);
+        let tail = header.tail.load(Ordering::Acquire);
         if head == tail {
             return None;
         }
 
         let word = std::mem::size_of::<usize>();
         let mut size_bytes = [0_u8; std::mem::size_of::<usize>()];
-        unsafe { self.inner.read_wrapped(head, &mut size_bytes) };
+        unsafe { ring.read_wrapped(head, &mut size_bytes) };
         let size = usize::from_ne_bytes(size_bytes);
-        let record_len = validated_record_len(head, tail, self.inner.size, size)?;
+        let record_len = validated_record_len(head, tail, ring.size, size)?;
 
         let mut data = vec![0_u8; size];
-        unsafe { self.inner.read_wrapped(head.wrapping_add(word), &mut data) };
-        self.inner
-            .head()
+        unsafe { ring.read_wrapped(head.wrapping_add(word), &mut data) };
+        header
+            .head
             .store(head.wrapping_add(record_len), Ordering::Release);
         T::from_raw_bytes(data)
     }
@@ -612,11 +574,46 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
+    fn arbitrary_capacity() -> usize {
+        let shift: u32 = kani::any();
+        kani::assume((4..=crate::allocation::CHANNEL_BYTES.ilog2()).contains(&shift));
+        1usize << shift
+    }
+
+    #[kani::proof]
+    fn wrapped_copy_preserves_payload_and_unwritten_bytes() {
+        const N: usize = 16;
+        let mut storage: [u8; N] = kani::any();
+        let original = storage;
+        let ring = Ring {
+            ptr: storage.as_mut_ptr(),
+            size: N,
+        };
+        let input: [u8; N] = kani::any();
+        let mut output = [0u8; N];
+        let position: usize = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= N);
+        unsafe {
+            ring.write_wrapped(position, &input[..len]);
+            ring.read_wrapped(position, &mut output[..len]);
+        }
+        // An arbitrary byte checks both sides of the wrap without unrolling a loop.
+        let i: usize = kani::any();
+        kani::assume(i < N);
+        let slot = position.wrapping_add(i) % N;
+        if i < len {
+            assert_eq!(storage[slot], input[i]);
+            assert_eq!(output[i], input[i]);
+        } else {
+            assert_eq!(storage[slot], original[slot]);
+            assert_eq!(output[i], 0);
+        }
+    }
+
     #[kani::proof]
     fn verify_ring_wrap_and_bounds_arithmetic() {
-        let shift: u32 = kani::any();
-        kani::assume((4..=20).contains(&shift));
-        let ring_size: usize = 1usize << shift;
+        let ring_size = arbitrary_capacity();
 
         let head: usize = kani::any();
         let used: usize = kani::any();
@@ -664,9 +661,7 @@ mod kani_proofs {
 
     #[kani::proof]
     fn verify_validated_record_len_rejects_oversized_or_overflowing_lengths() {
-        let shift: u32 = kani::any();
-        kani::assume((4..=20).contains(&shift));
-        let ring_size: usize = 1usize << shift;
+        let ring_size = arbitrary_capacity();
 
         let head: usize = kani::any();
         let used: usize = kani::any();
