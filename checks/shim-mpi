@@ -8,20 +8,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 [[ "$(uname -s)" == Linux ]] || skip "not a Linux host"
 require_pmu
 
-# Opt-in until the hang below is understood. Three CI iterations have not
-# explained it and it cannot be reproduced without a local MPI, so it is not
-# worth another pipeline of guessing:
-#
-#   - Preloaded into mpirun, MPI_Init blocked. Fixed with -genv.
-#   - Ubuntu's mpich then aborted in UCX probing RDMA. Fixed with UCX_TLS.
-#   - It now runs the ranks and `mperf record` never returns, which points at
-#     the recorder waiting on mpich's hydra daemons rather than at the shim.
-#
-# That last one is a lead worth chasing in the profiler, not here. Run with
-# MPERF_CHECK_MPI=1 once it is fixed.
-if [[ -z "${MPERF_CHECK_MPI:-}" ]]; then
-    skip "opt-in: set MPERF_CHECK_MPI=1 (record does not return under mpirun)"
-fi
+# MPICH launchers have hung during recording on hosted runners.
+[[ -n "${MPERF_CHECK_MPI:-}" ]] || skip "opt in with MPERF_CHECK_MPI=1"
 if ! command -v mpicc >/dev/null || ! command -v mpirun >/dev/null; then
     skip "no MPI implementation installed"
 fi
@@ -40,12 +28,23 @@ export UCX_TLS=sm,self
 export UCX_NET_DEVICES=
 
 dir="${CHECK_WORK}/rec-shim-mpi"
-# -genv puts the shim in the ranks. Preloading it into mpirun itself, which is
-# a launcher rather than an MPI process, hung the run.
+# Set LD_PRELOAD only in the ranks. The launcher must never load the shim.
 "${mperf}" record -s snapshot -o "${dir}" -- \
-    "$(command -v mpirun)" -n 2 -genv LD_PRELOAD "${shim}" "${fixture}" \
+    "$(command -v mpirun)" -n 2 env "LD_PRELOAD=${shim}" "${fixture}" \
     >"${dir}.log" 2>&1 || { cat "${dir}.log" >&2; fail "record of the MPI program failed"; }
 
-grep -q "rank 0 of 2" "${dir}.log" || { cat "${dir}.log" >&2; fail "the ranks did not run"; }
-assert_sql "${dir}" "SELECT COUNT(*) > 0 AS mpi_events_recorded FROM custom_events"
-note "MPI shim recorded events across two ranks"
+python3 - "${dir}" <<'PY' || fail "expected process metadata for both MPI ranks"
+import json
+import sys
+from pathlib import Path
+
+ranks = [json.loads(path.read_text())["rank"] for path in Path(sys.argv[1]).glob("process-*.json")]
+assert sorted(rank for rank in ranks if rank is not None) == [0, 1], ranks
+PY
+assert_sql "${dir}" "
+  SELECT COUNT(*) = 2 AS both_exchanges,
+         COUNT(*) FILTER (WHERE phase = 'init') = 1 AS init,
+         COUNT(*) FILTER (WHERE phase = 'finalize') = 1 AS finalize,
+         BOOL_AND(peer = 0 AND local_ns > 0 AND peer_ns > 0 AND uncertainty_ns >= 0) AS clocks
+  FROM clock_sync"
+note "MPI recorded both ranks and both clock exchanges"
