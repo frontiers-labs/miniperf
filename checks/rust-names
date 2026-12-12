@@ -6,7 +6,9 @@ command -v rustc >/dev/null || fail "rustc is required for the Rust-name fixture
 for mangling in legacy v0; do
     binary="${CHECK_WORK}/bin/rust-names-${mangling}"
     # New stable compilers gate legacy emission; this affects only the fixture compiler.
+    # The viewer opens this source in a different checkout on each desktop runner.
     RUSTC_BOOTSTRAP=1 rustc -Z unstable-options --crate-name rust_names -C "symbol-mangling-version=${mangling}" \
+        --remap-path-prefix="${checks_root%/*}=." \
         -C opt-level=1 -C debuginfo=2 -C force-frame-pointers=yes \
         "${checks_root}/fixtures/rust_names.rs" -o "${binary}" || fail "Rust fixture did not compile"
     cargo run --quiet --manifest-path "${checks_root}/../Cargo.toml" -p miniperf-symbolize \

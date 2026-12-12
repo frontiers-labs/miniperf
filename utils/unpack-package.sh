@@ -30,14 +30,9 @@ fi
 
 mkdir -p "${destination}"
 case "${archive}" in
-    *.zip) unzip -q -o "${archive}" -d "${destination}" ;;
+    *.zip) python -m zipfile -e "${archive}" "${destination}" ;;
     *)     tar -C "${destination}" -xf "${archive}" ;;
 esac
 
 root="$(find "${destination}" -maxdepth 1 -mindepth 1 -type d | head -1)"
-if [[ -z "${root}" ]]; then
-    # shutil.make_archive writes the Windows package's contents at the archive
-    # root rather than under a directory.
-    root="${destination}"
-fi
-(cd "${root}" && pwd)
+(cd "${root:-${destination}}" && pwd)
