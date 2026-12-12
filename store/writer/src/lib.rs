@@ -15,8 +15,9 @@ pub use recover::{RecoveryReport, recover_session};
 pub use tables::{
     ClockAnchorRow, ClockAnchorRows, ClockSyncRow, ClockSyncRows, DeviceClockRow, DeviceClockRows,
     EventKind, EventMetaRow, EventMetaRows, EventRow, EventRows, MemSampleRawRow, MemSampleRawRows,
-    ModuleRow, ModuleRows, PayloadRow, PayloadRows, SampleRawRow, SampleRawRows, SampleRow,
-    SampleRows, StackRow, StackRows, StringRow, StringRows, fit_device_clock,
+    MetricRow, MetricRows, ModuleRow, ModuleRows, PayloadRow, PayloadRows, ProcessRow, ProcessRows,
+    ResourceRow, ResourceRows, SampleRawRow, SampleRawRows, SampleRow, SampleRows, StackRow,
+    StackRows, StringRow, StringRows, fit_device_clock,
 };
 pub use writer::{SegmentWriter, write_table};
 

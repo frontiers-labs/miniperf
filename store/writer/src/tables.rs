@@ -289,6 +289,43 @@ table! {
     }
 }
 
+table! {
+    /// Resource measurements during recording.
+    ResourceRows(ResourceRow) {
+        timestamp_ns: i64,
+        resource: String,
+        resource_id: String,
+        category: String,
+        metric: String,
+        value: f64,
+        unit: String,
+        scope: String,
+        source: String,
+        quality: String,
+    }
+}
+
+table! {
+    /// Observed process lifetimes.
+    ProcessRows(ProcessRow) {
+        pid: i64,
+        ppid: i64,
+        start_ticks: i64,
+        first_seen_ns: i64,
+        last_seen_ns: i64,
+        command: String,
+        quality: String,
+    }
+}
+
+table! {
+    /// Scalar summary metrics within a single group.
+    MetricRows(MetricRow) {
+        metric: String,
+        value: f64,
+    }
+}
+
 impl ClockAnchorRows {
     /// Capture both clocks at a recording boundary.
     pub fn push(&mut self, anchor: &str) {

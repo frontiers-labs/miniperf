@@ -1,14 +1,14 @@
 mod allocations;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 
 use mperf_data::{Event, EventType, ProcMapEntry};
 use store::{
-    ClockAnchorRows, EventKind, EventRow, EventRows, MemSampleRawRow, MemSampleRawRows, ModuleRow,
-    ModuleRows, PayloadRow, PayloadRows, SampleRawRow, SampleRawRows, SegmentWriter,
-    StringInterner, xxh3,
+    ClockAnchorRows, EventKind, EventRow, EventRows, MemSampleRawRow, MemSampleRawRows, MetricRow,
+    MetricRows, ModuleRow, ModuleRows, PayloadRow, PayloadRows, ProcessRow, ProcessRows,
+    ResourceRow, ResourceRows, SampleRawRow, SampleRawRows, SegmentWriter, StringInterner, xxh3,
 };
 use thread_local::ThreadLocal;
 
@@ -70,14 +70,14 @@ struct Worker {
     payload_seen: HashSet<u64>,
     modules: HashSet<ProcMapEntry>,
     clock: ClockAnchorRows,
-    resources: Vec<libprof::ResourceSample>,
+    resources: ResourceRows,
     resources_writer: SegmentWriter,
     resources_flushed: std::time::Instant,
     /// Captured stack bytes buffered in `samples` and `mem_samples`.
     sample_bytes: usize,
     mem_sample_bytes: usize,
-    processes: Vec<libprof::ProcessInfo>,
-    metrics: Vec<(&'static str, String, f64)>,
+    processes: ProcessRows,
+    metrics: BTreeMap<&'static str, MetricRows>,
     directory: std::path::PathBuf,
 }
 
@@ -103,21 +103,21 @@ impl Worker {
             payload_seen: HashSet::new(),
             modules: HashSet::new(),
             clock,
-            resources: Vec::new(),
+            resources: ResourceRows::default(),
             // Roll small segments so a crash loses at most the open one: a
             // recording that dies still explains what the machine was doing.
             resources_writer: SegmentWriter::new(
                 dir,
                 "resource_samples",
                 None,
-                resource_sample_schema(),
+                ResourceRows::schema(),
             )
             .with_segment_bytes(256 * 1024),
             resources_flushed: std::time::Instant::now(),
             sample_bytes: 0,
             mem_sample_bytes: 0,
-            processes: Vec::new(),
-            metrics: Vec::new(),
+            processes: ProcessRows::default(),
+            metrics: BTreeMap::new(),
             directory: dir.to_owned(),
         }
     }
@@ -273,7 +273,18 @@ impl Worker {
     }
 
     fn consume_resource(&mut self, sample: libprof::ResourceSample) {
-        self.resources.push(sample);
+        self.resources.append(ResourceRow {
+            timestamp_ns: sample.timestamp_ns as i64,
+            resource: sample.resource,
+            resource_id: sample.resource_id,
+            category: sample.category,
+            metric: sample.metric,
+            value: sample.value,
+            unit: sample.unit,
+            scope: sample.scope,
+            source: sample.source,
+            quality: sample.quality,
+        });
         if self.resources.len() >= RESOURCE_BATCH_ROWS
             || self.resources_flushed.elapsed() >= RESOURCE_FLUSH_INTERVAL
         {
@@ -286,9 +297,10 @@ impl Worker {
         if self.resources.is_empty() {
             return;
         }
-        let rows = std::mem::take(&mut self.resources);
-        let result =
-            resource_sample_batch(&rows).and_then(|batch| self.resources_writer.write(&batch));
+        let result = self
+            .resources
+            .to_batch()
+            .and_then(|batch| self.resources_writer.write(&batch));
         if let Err(err) = result {
             eprintln!("failed to write resource samples: {err:#}");
         }
@@ -317,8 +329,7 @@ impl Worker {
         self.flush_mem_samples();
         self.flush_events();
         self.flush_resources();
-        let processes = process_batch(&self.processes);
-        let metrics = metric_batches(&self.metrics);
+        let processes = self.processes.to_batch();
         let mut modules = ModuleRows::default();
         for entry in std::mem::take(&mut self.modules) {
             modules.append(ModuleRow {
@@ -356,9 +367,9 @@ impl Worker {
                 eprintln!("failed to write {name}: {err:#}");
             }
         }
-        for (group, batch) in metrics {
+        for (group, mut rows) in self.metrics {
             let table = format!("{group}_metrics");
-            if let Err(err) = write(&table, batch) {
+            if let Err(err) = write(&table, rows.to_batch()) {
                 eprintln!("failed to write {table}: {err:#}");
             }
         }
@@ -385,8 +396,21 @@ impl EventDispatcher {
                         worker.modules.insert(entry);
                     }
                     Msg::Resource(sample) => worker.consume_resource(sample),
-                    Msg::Process(info) => worker.processes.push(info),
-                    Msg::Metric(group, name, value) => worker.metrics.push((group, name, value)),
+                    Msg::Process(info) => worker.processes.append(ProcessRow {
+                        pid: info.pid as i64,
+                        ppid: info.ppid as i64,
+                        start_ticks: info.start_ticks as i64,
+                        first_seen_ns: info.first_seen_ns as i64,
+                        last_seen_ns: info.last_seen_ns as i64,
+                        command: info.command,
+                        quality: info.quality,
+                    }),
+                    Msg::Metric(group, name, value) => {
+                        worker.metrics.entry(group).or_default().append(MetricRow {
+                            metric: name,
+                            value,
+                        })
+                    }
                 }
             }
             worker.finish()
@@ -492,127 +516,4 @@ impl libprof::Sink for EventDispatcher {
             }
         }
     }
-}
-
-fn resource_sample_schema() -> Arc<store::arrow::datatypes::Schema> {
-    use store::arrow::datatypes::{DataType, Field, Schema};
-    Arc::new(Schema::new(vec![
-        Field::new("timestamp_ns", DataType::Int64, false),
-        Field::new("resource", DataType::Utf8, false),
-        Field::new("resource_id", DataType::Utf8, false),
-        Field::new("category", DataType::Utf8, false),
-        Field::new("metric", DataType::Utf8, false),
-        Field::new("value", DataType::Float64, false),
-        Field::new("unit", DataType::Utf8, false),
-        Field::new("scope", DataType::Utf8, false),
-        Field::new("source", DataType::Utf8, false),
-        Field::new("quality", DataType::Utf8, false),
-    ]))
-}
-
-fn resource_sample_batch(
-    samples: &[libprof::ResourceSample],
-) -> anyhow::Result<store::arrow::record_batch::RecordBatch> {
-    use store::arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
-    let text = |field: fn(&libprof::ResourceSample) -> &str| -> ArrayRef {
-        Arc::new(StringArray::from(
-            samples.iter().map(field).collect::<Vec<_>>(),
-        ))
-    };
-    Ok(store::arrow::record_batch::RecordBatch::try_new(
-        resource_sample_schema(),
-        vec![
-            Arc::new(Int64Array::from(
-                samples
-                    .iter()
-                    .map(|sample| sample.timestamp_ns as i64)
-                    .collect::<Vec<_>>(),
-            )),
-            text(|sample| &sample.resource),
-            text(|sample| &sample.resource_id),
-            text(|sample| &sample.category),
-            text(|sample| &sample.metric),
-            Arc::new(Float64Array::from(
-                samples
-                    .iter()
-                    .map(|sample| sample.value)
-                    .collect::<Vec<_>>(),
-            )),
-            text(|sample| &sample.unit),
-            text(|sample| &sample.scope),
-            text(|sample| &sample.source),
-            text(|sample| &sample.quality),
-        ],
-    )?)
-}
-
-fn process_batch(
-    rows: &[libprof::ProcessInfo],
-) -> anyhow::Result<store::arrow::record_batch::RecordBatch> {
-    use store::arrow::array::{ArrayRef, Int64Array, StringArray};
-    use store::arrow::datatypes::{DataType, Field, Schema};
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("pid", DataType::Int64, false),
-        Field::new("ppid", DataType::Int64, false),
-        Field::new("start_ticks", DataType::Int64, false),
-        Field::new("first_seen_ns", DataType::Int64, false),
-        Field::new("last_seen_ns", DataType::Int64, false),
-        Field::new("command", DataType::Utf8, false),
-        Field::new("quality", DataType::Utf8, false),
-    ]));
-    let int = |field: fn(&libprof::ProcessInfo) -> i64| -> ArrayRef {
-        Arc::new(Int64Array::from(rows.iter().map(field).collect::<Vec<_>>()))
-    };
-    let text = |field: fn(&libprof::ProcessInfo) -> &str| -> ArrayRef {
-        Arc::new(StringArray::from(
-            rows.iter().map(field).collect::<Vec<_>>(),
-        ))
-    };
-    Ok(store::arrow::record_batch::RecordBatch::try_new(
-        schema,
-        vec![
-            int(|row| row.pid as i64),
-            int(|row| row.ppid as i64),
-            int(|row| row.start_ticks as i64),
-            int(|row| row.first_seen_ns as i64),
-            int(|row| row.last_seen_ns as i64),
-            text(|row| &row.command),
-            text(|row| &row.quality),
-        ],
-    )?)
-}
-
-/// Scalar summary metrics, one `<group>_metrics` table per group.
-fn metric_batches(
-    metrics: &[(&'static str, String, f64)],
-) -> Vec<(
-    &'static str,
-    anyhow::Result<store::arrow::record_batch::RecordBatch>,
-)> {
-    use store::arrow::array::{ArrayRef, Float64Array, StringArray};
-    use store::arrow::datatypes::{DataType, Field, Schema};
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("metric", DataType::Utf8, false),
-        Field::new("value", DataType::Float64, false),
-    ]));
-    let mut groups: Vec<&'static str> = metrics.iter().map(|(group, _, _)| *group).collect();
-    groups.sort_unstable();
-    groups.dedup();
-    groups
-        .into_iter()
-        .map(|group| {
-            let rows = metrics.iter().filter(|(name, _, _)| *name == group);
-            let names: Vec<&str> = rows.clone().map(|(_, name, _)| name.as_str()).collect();
-            let values: Vec<f64> = rows.map(|(_, _, value)| *value).collect();
-            let batch = store::arrow::record_batch::RecordBatch::try_new(
-                schema.clone(),
-                vec![
-                    Arc::new(StringArray::from(names)) as ArrayRef,
-                    Arc::new(Float64Array::from(values)),
-                ],
-            )
-            .map_err(anyhow::Error::from);
-            (group, batch)
-        })
-        .collect()
 }
