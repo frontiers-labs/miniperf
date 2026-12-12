@@ -15,20 +15,18 @@ usage_error() { printf 'check: %s\n' "$*" >&2; exit 2; }
 names=()
 while (($#)); do
     case "$1" in
-        --package|--recordings)
-            [[ -d "${2:-}" ]] || usage_error "$1 requires a directory"
-            if [[ "$1" == --package ]]; then
-                export MPERF_PACKAGE="$2"
-            else
-                export MPERF_RECORDINGS="$2"
-            fi
-            shift ;;
-        *) names+=("$1") ;;
+        --package) target=MPERF_PACKAGE ;;
+        --recordings) target=MPERF_RECORDINGS ;;
+        *) names+=("$1"); shift; continue ;;
     esac
-    shift
+    [[ -d "${2:-}" ]] || usage_error "$1 requires a directory"
+    export "$target=$2"
+    shift 2
 done
 
 selected=()
+needs_package=false
+probe_pmu=false
 for name in "${names[@]:-all}"; do
     case "$name" in
         all) paths=("${checks_root}"/*) ;;
@@ -43,20 +41,15 @@ for name in "${names[@]:-all}"; do
     for path in "${paths[@]}"; do
         [[ -f "$path" && -x "$path" && "$path" != "${checks_root}/run" ]] || continue
         selected+=("$path")
+        case "$path" in
+            "${checks_root}"/lint/*|"${checks_root}"/verify/*) continue ;;
+            "${checks_root}"/gui/*)
+                [[ -d "${MPERF_RECORDINGS:-}" ]] || usage_error "gui needs --recordings DIR or MPERF_RECORDINGS" ;;
+            *) probe_pmu=true ;;
+        esac
+        needs_package=true
     done
     (( ${#selected[@]} > start )) || usage_error "unknown or empty check: ${name}"
-done
-
-needs_package=false
-probe_pmu=false
-for path in "${selected[@]}"; do
-    case "$path" in
-        "${checks_root}"/lint/*|"${checks_root}"/verify/*) ;;
-        "${checks_root}"/gui/*)
-            [[ -d "${MPERF_RECORDINGS:-}" ]] || usage_error "gui needs --recordings DIR or MPERF_RECORDINGS"
-            needs_package=true ;;
-        *) needs_package=true; probe_pmu=true ;;
-    esac
 done
 
 CHECK_WORK="${CHECK_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/mperf-checks.XXXXXX")}" || exit 1
