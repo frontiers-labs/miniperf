@@ -1,7 +1,6 @@
 # Shared helpers for checks/<name>. Sourced, never executed.
 #
-# Exit codes: 0 pass, 1 fail, 3 skip (no PMU on this host). Only the PMU
-# oracle may produce 3, so a skip can never come from miniperf's own code.
+# Exit codes: 0 pass, 1 fail, 3 skip when a host prerequisite is absent.
 set -uo pipefail
 
 : "${MPERF_PACKAGE:?set MPERF_PACKAGE to an unpacked package root}"
@@ -40,6 +39,10 @@ cc_fixture() {
 # Deliberately independent of miniperf: a regression in libprof's capability
 # probing must not be able to look like absent hardware and be skipped.
 pmu_oracle() {
+    if [[ -n "${MPERF_PMU:-}" ]]; then
+        [[ "$MPERF_PMU" == present ]]
+        return
+    fi
     local oracle
     oracle="$(cc_fixture pmu_oracle)" || return 1
     "${oracle}"
@@ -49,27 +52,16 @@ require_pmu() {
     pmu_oracle || skip "no hardware counters on this host"
 }
 
-# The workload every recording check profiles. Counted, not timed: $SECONDS is
-# a bashism and /bin/sh is dash here, where a timed loop exits instantly.
-# The workload every recording check profiles. Counted, not timed: $SECONDS is
-# a bashism and /bin/sh is dash on Debian and Ubuntu, where a timed loop exits
-# instantly and every check then fails on an empty recording.
+# Count iterations because /bin/sh need not implement Bash's SECONDS.
 WORKLOAD_ITERATIONS=900000
 
-# Records <scenario> once into CHECK_WORK and echoes the directory. Memoised on
-# info.json existing, so a check can run alone and reruns are free.
-need_recording() {
-    local scenario="$1"; shift
-    local dir="${CHECK_WORK}/rec-${scenario}"
+# The three PMU checks share one recording within this run.
+need_snapshot() {
+    local dir="${CHECK_WORK}/rec-snapshot"
     if [[ ! -f "${dir}/info.json" ]]; then
-        local -a cmd
-        if [[ $# -gt 0 ]]; then
-            cmd=("$@")
-        else
-            cmd=(/bin/sh -c "i=0; while [ \$i -lt ${WORKLOAD_ITERATIONS} ]; do i=\$((i+1)); done")
-        fi
-        "${mperf}" record -s "${scenario}" -o "${dir}" -- "${cmd[@]}" >"${dir}.log" 2>&1 \
-            || { cat "${dir}.log" >&2; fail "record -s ${scenario} failed"; }
+        "${mperf}" record -s snapshot -o "${dir}" -- \
+            /bin/sh -c "i=0; while [ \$i -lt ${WORKLOAD_ITERATIONS} ]; do i=\$((i+1)); done" \
+            >"${dir}.log" 2>&1 || { cat "${dir}.log" >&2; fail "record -s snapshot failed"; }
     fi
     printf '%s' "${dir}"
 }

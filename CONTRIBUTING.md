@@ -49,10 +49,16 @@ are no hand-built tables: crates permitted to keep unit tests cannot depend on
 Add coverage as a check, not as a unit test:
 
 ```sh
-cargo xtask check           # every package check that applies to this host
-cargo xtask check lint      # source checks
-cargo xtask check gui       # the viewer, over MPERF_RECORDINGS
+cargo xtask check                      # build a local release package and run its checks
+cargo xtask check trace-capi pmu-snapshot
+cargo xtask check lint                 # source checks
+cargo xtask check verify               # requires Kani, Java and TLC
+cargo xtask check gui --recordings DIR # use the printed check output directory
 ```
+
+Pass `--package DIR` to test an unpacked package. CI supplies the same paths
+through `MPERF_PACKAGE` and `MPERF_RECORDINGS`. Each run gets a fresh output
+directory. Checks within a run share the same snapshot.
 
 A check that needs hardware counters calls `require_pmu` and exits 3 where
 there are none, which reports as a visible skip rather than a silent pass.

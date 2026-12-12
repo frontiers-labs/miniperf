@@ -8,7 +8,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 # Not applicable without a Linux host: this check drives perf_event_open.
 [[ "$(uname -s)" == Linux ]] || skip "not a Linux host"
 require_pmu
-dir="$(need_recording snapshot)"
+dir="$(need_snapshot)" || exit 1
 assert_sql "${dir}" "
   SELECT COUNT(*) > 0 AS attributed,
          MAX(share) < 0.99 AS not_all_in_one_symbol

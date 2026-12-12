@@ -15,10 +15,8 @@ for mangling in legacy v0; do
         || fail "${mangling} names did not retain identity/source information"
 done
 require_pmu
-recording_root="$(mktemp -d "${CHECK_WORK}/rust-name-recordings.XXXXXX")"
-note "Rust recordings: ${recording_root}"
 for mangling in legacy v0; do
-    dir="${recording_root}/rec-rust-names-${mangling}"
+    dir="${CHECK_WORK}/rec-rust-names-${mangling}"
     "${mperf}" record -s snapshot -o "${dir}" -- "${CHECK_WORK}/bin/rust-names-${mangling}" 2000000 \
         >"${dir}.log" 2>&1 || { cat "${dir}.log" >&2; fail "Rust recording failed"; }
     python3 "${checks_root}/../utils/verify-rust-names.py" --folded "${dir}/flamegraph_cycles.folded" "${CHECK_WORK}/bin/rust-names-${mangling}.names.tsv" \

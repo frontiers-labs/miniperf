@@ -7,49 +7,90 @@
 #   checks/run verify     formal verification checks (Kani + TLA+)
 #   checks/run NAME ...   named checks, wherever they live
 #
-# Exit 3 from a check means "does not apply here" and is not a failure. Only
-# the PMU oracle, which links nothing from miniperf, can cause one.
+# Exit 3 marks an inapplicable check. Verification requires both tools.
 set -uo pipefail
 checks_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export CHECK_WORK="${CHECK_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/mperf-checks.XXXXXX")}"
-mkdir -p "${CHECK_WORK}/bin"
+usage_error() { printf 'check: %s\n' "$*" >&2; exit 2; }
 
-read_lines() {
-    # bash 3.2, which is what macOS ships, has no mapfile.
-    local __array="$1"; shift
-    local __line
-    eval "${__array}=()"
-    while IFS= read -r __line; do
-        eval "${__array}+=(\"\${__line}\")"
-    done
-}
-
-resolve() {
-    for candidate in "${checks_root}/$1" "${checks_root}/lint/$1" "${checks_root}/gui/$1" "${checks_root}/verify/$1"; do
-        [[ -x "${candidate}" ]] && { printf '%s' "${candidate}"; return 0; }
-    done
-    return 1
-}
+names=()
+while (($#)); do
+    case "$1" in
+        --package|--recordings)
+            [[ -d "${2:-}" ]] || usage_error "$1 requires a directory"
+            if [[ "$1" == --package ]]; then
+                export MPERF_PACKAGE="$2"
+            else
+                export MPERF_RECORDINGS="$2"
+            fi
+            shift ;;
+        *) names+=("$1") ;;
+    esac
+    shift
+done
 
 selected=()
-# shellcheck disable=SC2034  # filled by read_lines through eval
-case "${1:-}" in
-    ""|all)  read_lines selected < <(find "${checks_root}" -maxdepth 1 -type f -perm -u+x ! -name run | sort) ;;
-    lint|gui|verify) read_lines selected < <(find "${checks_root}/$1" -maxdepth 1 -type f -perm -u+x | sort) ;;
-    *)       for name in "$@"; do
-                 path="$(resolve "${name}")" || { echo "unknown check: ${name}" >&2; exit 2; }
-                 selected+=("${path}")
-             done ;;
-esac
+for name in "${names[@]:-all}"; do
+    case "$name" in
+        all) paths=("${checks_root}"/*) ;;
+        lint|gui|verify) paths=("${checks_root}/${name}"/*) ;;
+        */*|run) usage_error "unknown check: ${name}" ;;
+        *) paths=("${checks_root}/"{,lint/,gui/,verify/}"${name}") ;;
+    esac
+    if [[ "$name" == verify ]]; then
+        [[ -x "$checks_root/verify/kani" && -x "$checks_root/verify/tla" ]] || usage_error "verify requires Kani and TLC checks"
+    fi
+    start=${#selected[@]}
+    for path in "${paths[@]}"; do
+        [[ -f "$path" && -x "$path" && "$path" != "${checks_root}/run" ]] || continue
+        selected+=("$path")
+    done
+    (( ${#selected[@]} > start )) || usage_error "unknown or empty check: ${name}"
+done
+
+needs_package=false
+probe_pmu=false
+for path in "${selected[@]}"; do
+    case "$path" in
+        "${checks_root}"/lint/*|"${checks_root}"/verify/*) ;;
+        "${checks_root}"/gui/*)
+            [[ -d "${MPERF_RECORDINGS:-}" ]] || usage_error "gui needs --recordings DIR or MPERF_RECORDINGS"
+            needs_package=true ;;
+        *) needs_package=true; probe_pmu=true ;;
+    esac
+done
+
+CHECK_WORK="${CHECK_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/mperf-checks.XXXXXX")}" || exit 1
+# A reused output directory must never turn a previous binary's snapshot
+# into evidence for this one. Reserve the run directory before any builds.
+mkdir -p "$CHECK_WORK" || exit 1
+if ! mkdir "${CHECK_WORK}/bin" 2>/dev/null; then
+    CHECK_WORK="$(mktemp -d "${CHECK_WORK}/run.XXXXXX")" || exit 1
+    mkdir "${CHECK_WORK}/bin" || exit 1
+fi
+export CHECK_WORK
+if "$needs_package"; then
+    # objdump must not block on a remote debug symbol server.
+    export DEBUGINFOD_URLS=''
+    if [[ -z "${MPERF_PACKAGE:-}" ]]; then
+        stage="$(mktemp -d "${TMPDIR:-/tmp}/mperf-build.XXXXXX")" || exit 1
+        trap 'rm -rf "${stage}"' EXIT
+        utils="${checks_root}/../utils"
+        "${utils}/package-miniperf.sh" "$(rustc --print host-tuple)" "${stage}/dist" || exit 1
+        MPERF_PACKAGE="$("${utils}/unpack-package.sh" "${stage}/dist" "${stage}/pkg")" || exit 1
+        export MPERF_PACKAGE
+    fi
+    printf 'Check output: %s\n' "${CHECK_WORK}"
+fi
 
 # Reported once, before anything runs, so a placement without counters is
 # visible in the log and in the job summary rather than inferred from skips.
-if [[ "$(uname -s)" == Linux && "${1:-}" != lint && "${1:-}" != verify ]]; then
+if "$probe_pmu" && [[ "$(uname -s)" == Linux ]]; then
     pmu=absent
-    if cc -O2 -o "${CHECK_WORK}/bin/pmu_oracle" "${checks_root}/fixtures/pmu_oracle.c" 2>/dev/null \
-       && "${CHECK_WORK}/bin/pmu_oracle"; then
+    cc -O2 -o "${CHECK_WORK}/bin/pmu_oracle" "${checks_root}/fixtures/pmu_oracle.c" || exit 1
+    if "${CHECK_WORK}/bin/pmu_oracle"; then
         pmu=present
     fi
+    export MPERF_PMU="$pmu"
     printf 'PMU oracle: %s\n' "${pmu}"
     [[ -n "${GITHUB_OUTPUT:-}" ]] && printf 'pmu=%s\n' "${pmu}" >> "${GITHUB_OUTPUT}"
     [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] && printf -- '- PMU oracle: **%s** (%s)\n' "${pmu}" \
