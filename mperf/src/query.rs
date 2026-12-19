@@ -476,6 +476,10 @@ fn encode_blob(bytes: &[u8]) -> String {
 
 const QUERY_GUIDE: &str = r#"mperf query — read-only SQL guide
 
+Start with `mperf report RESULTS` (and `--subtree`, `--callers`, `--compare`)
+for validity, TMA hierarchy, inclusive subsystems, and before/after diffs. Use
+`mperf query` for custom ad-hoc SQL over the recording's Parquet tables.
+
 USAGE
   mperf query [--format text|json] [--max-rows N] RESULTS 'SQL'
   mperf query [--format text|json] [--max-rows N] RESULTS --file PATH
@@ -511,7 +515,8 @@ COMMON DATASETS
   tma_intervals          TMA values grouped into one-second intervals
   recording_validity     Sample counts, lost/dropped counts, stack completeness, and TMA L1 validity
   roofline               Roofline loop throughput and arithmetic intensity
-  assembly_address_stats Sample counts and counters by assembly address
+  roofline_loops         Raw Roofline loop scalar/vector op and byte counts
+  assembly_address_stats Per-address counters (only written with `record --disassemble`)
   proc_map               Symbol and source information by instruction pointer
   snapshot_processes     Observed process-tree membership and coverage quality
   snapshot_resource_samples  Normalized CPU/memory/disk/network/uncore timeline
@@ -568,16 +573,12 @@ EXAMPLES
     "SELECT start_ns, metric, value FROM tma_intervals
      WHERE metric = 'retiring' ORDER BY start_ns"
 
-  # Roofline loop ranking
+  # Roofline loop ranking (scalar vs vector ops)
   mperf query ./results \
-    'SELECT function_name, file_name, line, vector_double_ops, vector_double_ai
-     FROM roofline ORDER BY vector_double_ops DESC LIMIT 20'
-
-  # Hottest assembly addresses with a window total
-  mperf query ./results \
-    'SELECT module_path, func_name, address, cycles,
-            SUM(cycles) OVER (PARTITION BY func_name) AS function_cycles
-     FROM assembly_address_stats ORDER BY cycles DESC LIMIT 30'
+    'SELECT function_name, file_name, line,
+            scalar_int_ops + scalar_float_ops + scalar_double_ops AS scalar_ops,
+            vector_int_ops + vector_float_ops + vector_double_ops AS vector_ops
+     FROM roofline_loops ORDER BY vector_ops + scalar_ops DESC LIMIT 20'
 
 AUTOMATION
   JSON output is an object containing schema_version, record_format_version,

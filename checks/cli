@@ -3,7 +3,7 @@
 # shellcheck source=checks/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 "${mperf}" --help >/dev/null || fail "mperf --help failed"
-for sub in list doctor stat record query show events-export recover; do
+for sub in list doctor stat record report query show events-export recover; do
     "${mperf}" "${sub}" --help >/dev/null 2>&1 || fail "mperf ${sub} --help failed"
 done
 "${mperf}" list >/dev/null || fail "mperf list failed"
@@ -48,5 +48,6 @@ if "${mperf}" stat -- sh -c 'echo CLEAN_STAT_STDOUT' >"${stat_stdout}" 2>"${stat
         || fail "mperf stat stderr missing elapsed time"
 fi
 "${mperf}" stat -- true >/dev/null 2>&1 || true
+"${mperf}" stat -e cycles,instructions,branch-misses -- true >/dev/null 2>&1 || true
 
 note "cli surface ok"

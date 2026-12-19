@@ -19,7 +19,7 @@ done
 require_pmu
 for mangling in legacy v0; do
     dir="${CHECK_WORK}/rec-rust-names-${mangling}"
-    "${mperf}" record -s snapshot -o "${dir}" -- "${CHECK_WORK}/bin/rust-names-${mangling}" 2000000 \
+    "${mperf}" record -s snapshot --disassemble -o "${dir}" -- "${CHECK_WORK}/bin/rust-names-${mangling}" 2000000 \
         >"${dir}.log" 2>&1 || { cat "${dir}.log" >&2; fail "Rust recording failed"; }
     python3 "${checks_root}/../utils/verify-rust-names.py" --folded "${dir}/flamegraph_cycles.folded" "${CHECK_WORK}/bin/rust-names-${mangling}.names.tsv" \
         || fail "folded stacks split Rust type arguments into frames"

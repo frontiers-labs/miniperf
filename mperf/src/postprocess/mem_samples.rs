@@ -336,10 +336,14 @@ fn write_alloc_site_memory(
         "alloc_site",
         rows.iter()
             .map(|(site, _)| {
-                sites
-                    .get(&site.1)
-                    .map(|frames| resolve_folded_stack(resolver, resolved_ips, site.0, frames))
-                    .unwrap_or_else(|| "[unknown]".to_owned())
+                if site.1 == 0 {
+                    "[unattributed (stack not sampled)]".to_owned()
+                } else {
+                    sites
+                        .get(&site.1)
+                        .map(|frames| resolve_folded_stack(resolver, resolved_ips, site.0, frames))
+                        .unwrap_or_else(|| "[unknown]".to_owned())
+                }
             })
             .collect(),
     );

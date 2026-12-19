@@ -139,7 +139,7 @@ impl Source for AllocationSource {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(std::time::Duration::from_micros(200));
             }
             result.packets_dropped = receiver.dropped_count() as u64;
             result.invalid |= missing_packets > result.packets_dropped;

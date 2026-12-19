@@ -60,4 +60,11 @@ assert_sql "${dir}" "
   FROM samples s
   LEFT JOIN stacks k ON k.stack_id = s.stack_id
   LEFT JOIN strings e ON e.id = s.event_id"
-note "snapshot recording carries hardware counters and validity metadata"
+[[ ! -e "${dir}/assembly_lines.parquet" ]] \
+    || fail "default snapshot recording should not run eager disassembly without --disassemble"
+"${mperf}" report "${dir}" >/dev/null || fail "mperf report failed on snapshot"
+"${mperf}" report -f json "${dir}" | grep -q '"inclusive_functions"' \
+    || fail "mperf report -f json missing inclusive_functions"
+"${mperf}" report --compare "${dir}" "${dir}" >/dev/null \
+    || fail "mperf report --compare failed on snapshot"
+note "snapshot recording carries hardware counters, validity metadata, and report output"

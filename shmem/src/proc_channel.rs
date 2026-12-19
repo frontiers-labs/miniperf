@@ -218,6 +218,37 @@ impl<T: Sendable> Sender<T> {
         self.inner.shmem.name()
     }
 
+    /// Copies a message into the ring if space is available, returning `Ok(false)`
+    /// without counting a drop when the ring is temporarily full.
+    pub fn try_send(&self, object: &T) -> Result<bool, Error> {
+        if self.closed.get() {
+            return Ok(true);
+        }
+        let header = self.inner.header();
+        let ring = &self.inner.ring;
+        let data = object.as_raw_bytes();
+        let word = std::mem::size_of::<usize>();
+        let Some(record_len) = encoded_record_len(data.len()) else {
+            return Ok(false);
+        };
+        let tail = header.tail.load(Ordering::Relaxed);
+        let head = header.head.load(Ordering::Acquire);
+        if !ring_can_fit(head, tail, ring.size, record_len) {
+            return Ok(false);
+        }
+
+        unsafe {
+            ring.write_wrapped(tail, &data.len().to_ne_bytes());
+            ring.write_wrapped(tail.wrapping_add(word), &data);
+        }
+        // Publish only after the entire record is in shared memory.
+        header
+            .tail
+            .store(tail.wrapping_add(record_len), Ordering::Release);
+        self.inner.sem.post()?;
+        Ok(true)
+    }
+
     /// Copies a message into the ring, or drops it and increments the counter if full.
     /// The copy and publication finish before return; the channel retains no borrow.
     pub fn send_sync(&self, object: &T) -> Result<(), Error> {
@@ -501,6 +532,22 @@ mod tests {
         assert_eq!(receiver.dropped_count(), 1);
         assert_eq!(receiver.recv_sync(), Some(1));
         assert_eq!(receiver.recv_sync(), Some(2));
+    }
+
+    #[test]
+    fn try_send_reports_full_without_dropping() {
+        let name = name("try_send");
+        let sender = Sender::<u64>::new(&name, 32).unwrap();
+        let mut receiver = Receiver::<u64>::attach(&name, 32).unwrap();
+        assert!(sender.try_send(&1).unwrap());
+        assert!(sender.try_send(&2).unwrap());
+        assert!(!sender.try_send(&3).unwrap());
+        assert_eq!(sender.dropped_count(), 0);
+        assert_eq!(receiver.recv_sync(), Some(1));
+        assert!(sender.try_send(&3).unwrap());
+        assert_eq!(sender.dropped_count(), 0);
+        assert_eq!(receiver.recv_sync(), Some(2));
+        assert_eq!(receiver.recv_sync(), Some(3));
     }
 
     #[test]

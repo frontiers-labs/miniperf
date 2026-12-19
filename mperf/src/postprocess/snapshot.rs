@@ -245,13 +245,54 @@ fn write_findings(tables: &Tables, info: &RecordInfo) -> Result<()> {
         .max(1.0);
     let duration_s = duration_ns / 1_000_000_000.0;
     let cgroup_cpu_s = max_metric(tables, "cgroup_cpu_time");
+    let user_s = {
+        let cg = max_metric(tables, "cgroup_user_time");
+        if cg > 0.0 {
+            cg
+        } else {
+            max_metric(tables, "user_time")
+        }
+    };
+    let sys_s = {
+        let cg = max_metric(tables, "cgroup_system_time");
+        if cg > 0.0 {
+            cg
+        } else {
+            max_metric(tables, "system_time")
+        }
+    };
     let cpu_s = if cgroup_cpu_s > 0.0 {
         cgroup_cpu_s
     } else {
-        max_metric(tables, "user_time") + max_metric(tables, "system_time")
+        user_s + sys_s
     };
     let logical = info.logical_cpu_count.unwrap_or(1).max(1) as f64;
-    let cpu_percent = cpu_s / duration_s / logical * 100.0;
+    let busy_cores = cpu_s / duration_s;
+    let cpu_percent = busy_cores / logical * 100.0;
+    let active_threads = if tables.has_table("pmu_counters") {
+        tables
+            .scalar_f64("SELECT COUNT(DISTINCT thread_id) FROM pmu_counters")
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let on_cpu_ratio = if active_threads > 0.0 {
+        busy_cores / active_threads
+    } else {
+        0.0
+    };
+    let on_cpu_pct = (on_cpu_ratio * 100.0).clamp(0.0, 100.0);
+    let user_sys_total = user_s + sys_s;
+    let user_pct = if user_sys_total > 0.0 {
+        user_s / user_sys_total * 100.0
+    } else {
+        0.0
+    };
+    let sys_pct = if user_sys_total > 0.0 {
+        sys_s / user_sys_total * 100.0
+    } else {
+        0.0
+    };
     let cgroup_memory = max_metric(tables, "cgroup_memory_peak");
     let rss = if cgroup_memory > 0.0 {
         cgroup_memory
@@ -318,6 +359,18 @@ fn write_findings(tables: &Tables, info: &RecordInfo) -> Result<()> {
     };
 
     let mut findings = Vec::<Finding>::new();
+    let cpu_evidence = if active_threads > 0.0 && cpu_s > 0.0 {
+        format!(
+            "average {busy_cores:.2} busy cores across {active_threads:.0} sampled thread(s) \
+             ({on_cpu_pct:.0}% on-CPU; {user_pct:.0}% user / {sys_pct:.0}% sys); \
+             {cpu_percent:.1}% of {logical:.0} logical CPUs; CPU PSI {cpu_psi:.1}%"
+        )
+    } else {
+        format!(
+            "average {busy_cores:.2} busy cores ({cpu_percent:.1}% of {logical:.0} logical CPUs); \
+             CPU PSI {cpu_psi:.1}%"
+        )
+    };
     if cpu_percent >= 85.0 || cpu_psi >= 5.0 {
         findings.push(Finding {
             severity: "high",
@@ -325,9 +378,38 @@ fn write_findings(tables: &Tables, info: &RecordInfo) -> Result<()> {
             tie_order: 1,
             resource: "cpu",
             finding: "CPU capacity or run queue pressure is high".into(),
-            evidence: format!("tree CPU utilization {cpu_percent:.1}%; CPU PSI {cpu_psi:.1}%"),
-            recommendation: "Inspect the Hotspots view, then run the TMA scenario or `perf sched timehist` to separate pipeline stalls from scheduling delay.".into(),
+            evidence: cpu_evidence,
+            recommendation: "Run `mperf record -s tma` to classify the CPU pipeline bottleneck, or `perf sched timehist` if scheduling delay is high.".into(),
             scope: "mixed",
+            quality: tree_quality,
+        });
+    } else if cpu_s > 0.0 && busy_cores >= 0.70 && (active_threads <= 1.0 || on_cpu_ratio >= 0.70) {
+        findings.push(Finding {
+            severity: "high",
+            impact: on_cpu_pct.max(cpu_percent),
+            tie_order: 1,
+            resource: "cpu",
+            finding: "Workload is CPU-bound on active threads".into(),
+            evidence: cpu_evidence,
+            recommendation: "Run `mperf record -s tma` to classify the CPU pipeline bottleneck (frontend/code-size, memory, compute/retiring, or bad speculation).".into(),
+            scope: "process_tree",
+            quality: tree_quality,
+        });
+    } else if cpu_s > 0.0
+        && duration_s >= 0.5
+        && active_threads >= 1.0
+        && busy_cores < 0.70
+        && on_cpu_ratio < 0.50
+    {
+        findings.push(Finding {
+            severity: "medium",
+            impact: ((1.0 - on_cpu_ratio) * 100.0).clamp(0.0, 100.0),
+            tie_order: 4,
+            resource: "cpu",
+            finding: "Workload spends substantial time off-CPU / waiting".into(),
+            evidence: cpu_evidence,
+            recommendation: "CPU sampling only observes on-CPU time. Inspect disk, network, memory, and scheduling findings, then trace waits with `strace -c -f` or `perf sched`.".into(),
+            scope: "process_tree",
             quality: tree_quality,
         });
     } else {
@@ -337,8 +419,8 @@ fn write_findings(tables: &Tables, info: &RecordInfo) -> Result<()> {
             tie_order: 10,
             resource: "cpu",
             finding: "CPU capacity has headroom".into(),
-            evidence: format!("tree CPU utilization {cpu_percent:.1}%; CPU PSI {cpu_psi:.1}%"),
-            recommendation: "Use Hotspots to confirm where CPU time is spent before enabling a higher-frequency profile.".into(),
+            evidence: cpu_evidence,
+            recommendation: "Run `mperf record -s tma` if this workload is latency- or throughput-sensitive on CPU.".into(),
             scope: "process_tree",
             quality: tree_quality,
         });

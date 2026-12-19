@@ -1460,14 +1460,7 @@ fn write_loop_artifact(
         .with_context(|| format!("read Roofline executable '{}'", executable.display()))?;
     let object = object::File::parse(object_data.as_slice())
         .with_context(|| format!("parse Roofline executable '{}'", executable.display()))?;
-    let link_text_start = executable_segment_start(&object)
-        .context("Roofline executable has no executable ELF load segment")?;
-    let load_bias = image.start.checked_sub(link_text_start).with_context(|| {
-        format!(
-            "QEMU main-image start {:#x} precedes executable segment {link_text_start:#x}",
-            image.start
-        )
-    })?;
+    let load_bias = derive_load_bias(image, &object)?;
     let runtime_entry = object
         .entry()
         .checked_add(load_bias)
@@ -1636,6 +1629,38 @@ fn write_loop_artifact(
     )
     .with_context(|| format!("write QEMU loop artifact '{}'", path.display()))?;
     Ok((natural_count, irreducible_count))
+}
+
+fn derive_load_bias(image: ImageInfo, object: &object::File<'_>) -> Result<u64> {
+    let link_text_start = executable_segment_start(object)
+        .context("Roofline executable has no executable ELF load segment")?;
+    let elf_entry = object.entry();
+    // DynamoRIO (and QEMU on static binaries) reports the main executable's
+    // runtime entry point inside `image.start..image.end`. Using `image.entry -
+    // object.entry()` is exact even when the executable PT_LOAD segment's
+    // `p_vaddr` is not page-aligned (as produced by `rustc`/`lld`) while
+    // `image.start` is the page-aligned mmap start.
+    if (image.start..image.end).contains(&image.entry)
+        && let Some(bias) = image.entry.checked_sub(elf_entry)
+        && (bias & 0xfff) == 0
+    {
+        return Ok(bias);
+    }
+    // For dynamically linked executables under QEMU, `image.entry` belongs to
+    // the dynamic linker outside `image.start..image.end`. Fall back to the
+    // executable segment's link address, accounting for a page-aligned
+    // `image.start` if the backend reported the mmap base rather than `p_vaddr`.
+    let anchor = if (image.start & 0xfff) == 0 && (link_text_start & 0xfff) != 0 {
+        link_text_start & !0xfff
+    } else {
+        link_text_start
+    };
+    image.start.checked_sub(anchor).with_context(|| {
+        format!(
+            "QEMU main-image start {:#x} precedes executable segment {link_text_start:#x}",
+            image.start
+        )
+    })
 }
 
 fn executable_segment_start(object: &object::File<'_>) -> Option<u64> {
