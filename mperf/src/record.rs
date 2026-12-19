@@ -67,19 +67,30 @@ fn scenario_name(scenario: Scenario) -> String {
     format!("{scenario:?}").to_lowercase()
 }
 
+pub struct RecordOptions {
+    pub roofline: roofline::Options,
+    pub duration: Option<std::time::Duration>,
+    pub stack_size: Option<u32>,
+    pub allocations: crate::source::AllocationMode,
+}
+
 pub async fn do_record(
     scenario: Scenario,
     output_directory: &Path,
     pid: Option<u32>,
     command: Vec<String>,
-    roofline_options: roofline::Options,
-    duration: Option<std::time::Duration>,
-    allocations: crate::source::AllocationMode,
+    options: RecordOptions,
 ) -> Result<()> {
-    println!("Record profile with {scenario:?} scenario");
+    let RecordOptions {
+        roofline: roofline_options,
+        duration,
+        stack_size,
+        allocations,
+    } = options;
+    eprintln!("Record profile with {scenario:?} scenario");
 
     let fidelity = crate::source::resolve_fidelity(scenario);
-    println!(
+    eprintln!(
         "Capture fidelity: {} at '{}'{}",
         fidelity.scenario,
         fidelity.rung,
@@ -100,9 +111,9 @@ pub async fn do_record(
     let cpu_info = if scenario == Scenario::Mem
         && roofline::uses_native_performance(&roofline_options, &command)?
     {
-        println!("Calibrating sustainable host memory bandwidth...");
+        eprintln!("Calibrating sustainable host memory bandwidth...");
         let calibration = roofline::calibrate_memory_host()?;
-        println!(
+        eprintln!(
             "Host memory ceiling: {:.2} GB/s ({} Rayon threads)",
             calibration.gbytes_per_second, calibration.threads
         );
@@ -113,14 +124,14 @@ pub async fn do_record(
     } else if scenario == Scenario::Roofline
         && roofline::uses_native_performance(&roofline_options, &command)?
     {
-        println!("Calibrating host Roofline ceilings...");
+        eprintln!("Calibrating host Roofline ceilings...");
         let calibration = roofline::calibrate_host()?;
-        println!(
+        eprintln!(
             "Host ceilings: {:.2} GFLOP/s FP64, {:.2} GB/s memory ({} Rayon threads)",
             calibration.fp64_gflops, calibration.memory_gbytes_per_second, calibration.threads
         );
         if let Some(single) = &calibration.single_thread {
-            println!(
+            eprintln!(
                 "Single-thread ceilings: {:.2} GFLOP/s FP64, {:.2} GB/s memory",
                 single.fp64_gflops, single.memory_gbytes_per_second
             );
@@ -131,7 +142,7 @@ pub async fn do_record(
         }
     } else {
         if matches!(scenario, Scenario::Roofline | Scenario::Mem) {
-            println!(
+            eprintln!(
                 "Skipping host Roofline calibration: the selected method does not measure native performance"
             );
         }
@@ -152,6 +163,7 @@ pub async fn do_record(
             &command,
             output_directory,
             duration,
+            stack_size,
             allocations,
         ),
         Scenario::Mem if pid.is_some() => Err(anyhow::anyhow!(
@@ -164,7 +176,7 @@ pub async fn do_record(
             output_directory,
         )
         .await
-        .map(|info| (info, Vec::new())),
+        .map(|info| (info, Vec::new(), 0)),
         Scenario::Roofline => roofline::record(
             &roofline_options,
             dispatcher.clone(),
@@ -172,15 +184,23 @@ pub async fn do_record(
             output_directory,
         )
         .await
-        .map(|info| (info, Vec::new())),
-        Scenario::TMA => topdown(dispatcher.clone(), &command, output_directory, allocations),
+        .map(|info| (info, Vec::new(), 0)),
+        Scenario::TMA => topdown(
+            dispatcher.clone(),
+            pid,
+            &command,
+            output_directory,
+            duration,
+            stack_size,
+            allocations,
+        ),
     };
 
     drop(dispatcher);
 
     join_handle.join().await?;
 
-    let (info, collectors) = recorded?;
+    let (info, collectors, lost_samples) = recorded?;
 
     let json_command = if !command.is_empty() {
         Some(command.clone())
@@ -220,6 +240,7 @@ pub async fn do_record(
         cpu_info,
         capture_fidelity: vec![fidelity],
         collectors,
+        lost_samples,
         scenario_info: info,
     };
 
@@ -228,14 +249,45 @@ pub async fn do_record(
         serde_json::to_writer(&mut info_file, &ri)?;
     }
 
-    println!("Postprocessing...");
+    eprintln!("Postprocessing...");
     kdam::term::init(false);
     kdam::term::hide_cursor()?;
 
     let pb = kdam::tqdm!(total = 100);
-    perform_postprocessing(output_directory, pb).await?;
+    let validity = perform_postprocessing(output_directory, pb).await?;
 
     kdam::term::show_cursor()?;
+
+    if !validity.warnings.is_empty() {
+        eprintln!("Recording validity summary:");
+        eprintln!(
+            "  samples: {} retained / {} total (lost: {}, dropped unmapped PID: {})",
+            validity.retained_samples,
+            validity.total_samples,
+            validity.lost_samples,
+            validity.dropped_unmapped_pid_samples
+        );
+        eprintln!(
+            "  stacks:  dwarf {:.1}%, lbr {:.1}%, fp {:.1}%, ip_only {:.1}% (truncated: {:.1}%, unknown leaf: {:.1}%)",
+            validity.dwarf_stack_pct,
+            validity.lbr_stack_pct,
+            validity.fp_stack_pct,
+            validity.ip_only_stack_pct,
+            validity.truncated_stack_pct,
+            validity.unknown_frame_pct
+        );
+        if let Some(l1_sum) = validity.l1_sum {
+            eprintln!(
+                "  TMA L1:  sum {:.2}% (residual {:+.2}%, status: {})",
+                l1_sum * 100.0,
+                validity.l1_residual.unwrap_or(0.0) * 100.0,
+                validity.l1_validity.as_deref().unwrap_or("unknown")
+            );
+        }
+        for warning in &validity.warnings {
+            eprintln!("  warning: {warning}");
+        }
+    }
 
     Ok(())
 }
@@ -253,15 +305,16 @@ fn snapshot(
     command: &[String],
     output_directory: &Path,
     duration: Option<std::time::Duration>,
+    stack_size: Option<u32>,
     allocations: crate::source::AllocationMode,
-) -> Result<(ScenarioInfo, Vec<mperf_data::SnapshotCollectorStatus>)> {
+) -> Result<(ScenarioInfo, Vec<mperf_data::SnapshotCollectorStatus>, u64)> {
     if pid.is_none() && command.is_empty() {
         anyhow::bail!("record snapshot requires a command or --pid");
     }
 
     let pass = Pass {
         name: "snapshot",
-        pmu: crate::source::pmu_sampling_source(Scenario::Snapshot),
+        pmu: crate::source::pmu_sampling_source(Scenario::Snapshot, stack_size),
         optional: vec![
             Box::new(libprof::InternalEventsSource),
             Box::new(libprof::HostTelemetrySource::default()),
@@ -299,8 +352,10 @@ fn snapshot(
     }
 
     pass.start(&context)?;
-    let stop_reason = wait_for_target(&dispatcher, process.as_deref(), recorded_pid, duration)?;
+    let wait_result = wait_for_target(&dispatcher, process.as_deref(), recorded_pid, duration);
     let statuses = pass.stop(&context);
+    let stop_reason = wait_result?;
+    let lost_samples = pass.lost_samples();
     warn_if_sample_rate_lowered(&pass);
     let recorded_counters = pass.recorded_counters();
     let collectors: Vec<mperf_data::SnapshotCollectorStatus> = statuses
@@ -333,6 +388,7 @@ fn snapshot(
             warnings,
         }),
         collectors,
+        lost_samples,
     ))
 }
 
@@ -344,11 +400,13 @@ fn wait_for_target(
     root_pid: u32,
     duration: Option<std::time::Duration>,
 ) -> Result<String> {
+    let interrupt = libprof::InterruptGuard::install();
     let started = std::time::Instant::now();
     let mut known_pids = HashSet::new();
     let mut root_waited = false;
     if let Some(process) = process {
-        process.cont();
+        process.cont().context("failed to execute target command")?;
+        publish_process_maps(dispatcher, root_pid);
     }
     loop {
         let tree = libprof::process_tree(root_pid);
@@ -378,6 +436,15 @@ fn wait_for_target(
             }
             .to_string());
         }
+        if interrupt.is_interrupted() {
+            if let Some(process) = process {
+                terminate(process, root_pid);
+                if !root_waited {
+                    let _ = process.wait();
+                }
+            }
+            return Ok("signal".to_string());
+        }
         if duration.is_some_and(|limit| started.elapsed() >= limit) {
             if let Some(process) = process {
                 // A launched command belongs to this recording. Terminate every
@@ -390,7 +457,7 @@ fn wait_for_target(
             }
             return Ok("duration".to_string());
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -460,10 +527,16 @@ fn publish_process_maps(dispatcher: &Arc<EventDispatcher>, pid: u32) {
 
 fn topdown(
     dispatcher: Arc<EventDispatcher>,
+    pid: Option<u32>,
     command: &[String],
     output_directory: &Path,
+    duration: Option<std::time::Duration>,
+    stack_size: Option<u32>,
     allocations: crate::source::AllocationMode,
-) -> Result<(ScenarioInfo, Vec<mperf_data::SnapshotCollectorStatus>)> {
+) -> Result<(ScenarioInfo, Vec<mperf_data::SnapshotCollectorStatus>, u64)> {
+    if pid.is_none() && command.is_empty() {
+        anyhow::bail!("record tma requires a command or --pid");
+    }
     let scenario = libprof::tma_scenario().context("TMA is not supported on this CPU")?;
     // Validate the formula groups, but do not turn each one into an independent
     // sampling leader. Multiple cycle leaders multiply the interrupt rate and
@@ -478,7 +551,7 @@ fn topdown(
     // instruction-level memory attribution for free where the host has it.
     let pass = Pass {
         name: "tma",
-        pmu: crate::source::pmu_sampling_source(Scenario::TMA),
+        pmu: crate::source::pmu_sampling_source(Scenario::TMA, stack_size),
         optional: vec![
             Box::new(libprof::InternalEventsSource),
             Box::new(libprof::PreciseMemorySource::default()),
@@ -492,16 +565,20 @@ fn topdown(
     }
     let mut pass = pass.resolve(output_directory)?;
     let child_env = pass.child_environment(output_directory);
-    let process = Rc::new(Process::new(command, &child_env)?);
+    let process = if pid.is_none() {
+        Some(Rc::new(Process::new(command, &child_env)?))
+    } else {
+        None
+    };
     let context = SessionContext {
         directory: output_directory.to_owned(),
         sink: dispatcher.clone(),
-        process: Some(process.clone()),
-        attached_pid: None,
+        process: process.clone(),
+        attached_pid: pid,
     };
-    let recorded_pid = process.pid();
-    if cfg!(target_os = "macos") {
-        publish_process_maps(&dispatcher, recorded_pid as u32);
+    let recorded_pid = context.root_pid();
+    if cfg!(target_os = "macos") || pid.is_some() {
+        publish_process_maps(&dispatcher, recorded_pid);
     }
 
     pass.start(&context)?;
@@ -521,11 +598,10 @@ fn topdown(
         );
     }
 
-    process.cont();
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    publish_process_maps(&dispatcher, recorded_pid as u32);
-    process.wait()?;
+    let wait_result = wait_for_target(&dispatcher, process.as_deref(), recorded_pid, duration);
     let statuses = pass.stop(&context);
+    wait_result?;
+    let lost_samples = pass.lost_samples();
     for status in statuses
         .iter()
         .filter(|status| status.status != "available")
@@ -535,7 +611,7 @@ fn topdown(
 
     Ok((
         ScenarioInfo::TMA(mperf_data::TMAInfo {
-            pid: recorded_pid,
+            pid: recorded_pid as i32,
             counters: recorded_counters,
             groups: scenario.groups,
             precise_attribution: scenario.precise_attribution,
@@ -544,5 +620,6 @@ fn topdown(
             ui: scenario.ui,
         }),
         statuses,
+        lost_samples,
     ))
 }

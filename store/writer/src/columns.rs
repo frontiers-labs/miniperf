@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray, UInt64Array};
+use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray, UInt64Array};
 use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
 
@@ -56,6 +56,16 @@ impl Columns {
     /// Append a nullable UTF-8 string column.
     pub fn text_opt(&mut self, name: &str, values: Vec<Option<String>>) {
         self.push(name, true, Arc::new(StringArray::from(values)));
+    }
+
+    /// Append a non-null boolean column.
+    pub fn bool(&mut self, name: &str, values: Vec<bool>) {
+        self.push(name, false, Arc::new(BooleanArray::from(values)));
+    }
+
+    /// Append a nullable boolean column.
+    pub fn bool_opt(&mut self, name: &str, values: Vec<Option<bool>>) {
+        self.push(name, true, Arc::new(BooleanArray::from(values)));
     }
 
     /// Build the batch, rejecting columns with different lengths.

@@ -229,14 +229,18 @@ fn sampling_group_check(scenario: Scenario, probe: &Result<SamplingProbe, String
     )
 }
 
-fn hardware_counter_check(caps: &Capabilities) -> Check {
+fn hardware_counter_check(caps: &Capabilities, scenario: Option<Scenario>) -> Check {
     if caps.hardware_counters {
         check("hardware counters", "cpu-cycles opens", Severity::Ok, "-")
     } else {
+        let severity = match scenario {
+            Some(Scenario::Mem | Scenario::Roofline) => Severity::Degraded,
+            _ => Severity::Blocker,
+        };
         check(
             "hardware counters",
             "cpu-cycles cannot be opened - no PMU access (virtualized host or paranoid level)",
-            Severity::Blocker,
+            severity,
             "lower perf_event_paranoid, or run on hardware that exposes a PMU",
         )
     }
@@ -283,8 +287,8 @@ fn bpf_checks(caps: &Capabilities, tooling: &Tooling) -> Vec<Check> {
     } else {
         check(
             "bpftrace",
-            "not installed - snapshot loses scheduler, block-IO and TCP metrics",
-            Severity::Blocker,
+            "not installed - snapshot loses optional scheduler, block-IO and TCP metrics",
+            Severity::Degraded,
             "install bpftrace (pacman -S bpftrace / apt install bpftrace / dnf install bpftrace)",
         )
     }];
@@ -292,8 +296,8 @@ fn bpf_checks(caps: &Capabilities, tooling: &Tooling) -> Vec<Check> {
     checks.push(if !caps.kernel_btf {
         check(
             "eBPF collection (snapshot)",
-            "kernel BTF missing at /sys/kernel/btf/vmlinux",
-            Severity::Blocker,
+            "kernel BTF missing at /sys/kernel/btf/vmlinux - optional BPF collector will be skipped",
+            Severity::Degraded,
             "boot a kernel built with CONFIG_DEBUG_INFO_BTF",
         )
     } else if caps.is_root {
@@ -306,9 +310,9 @@ fn bpf_checks(caps: &Capabilities, tooling: &Tooling) -> Vec<Check> {
     } else {
         check(
             "eBPF collection (snapshot)",
-            "not root - the BPF collector will be skipped",
-            Severity::Blocker,
-            "run snapshot under sudo: sudo mperf record -s snapshot -o OUT -- CMD",
+            "not root - optional BPF collector will be skipped (PMU sampling still works)",
+            Severity::Degraded,
+            "run snapshot under sudo for eBPF telemetry: sudo mperf record -s snapshot -o OUT -- CMD",
         )
     });
 
@@ -355,7 +359,7 @@ fn mechanism_feature(mechanism: Mechanism) -> &'static str {
 
 /// Mechanisms worth reporting on this host: no Arm SPE row on x86, no PEBS row
 /// on AMD, nothing vendor-specific on architectures that cannot have it.
-fn applicable_mechanisms(caps: &Capabilities) -> Vec<Mechanism> {
+fn applicable_mechanisms(caps: &Capabilities, scenario: Option<Scenario>) -> Vec<Mechanism> {
     let mut mechanisms = Vec::new();
     match caps.arch.as_str() {
         "x86_64" | "x86" => {
@@ -376,7 +380,42 @@ fn applicable_mechanisms(caps: &Capabilities) -> Vec<Mechanism> {
         _ => {}
     }
     mechanisms.push(Mechanism::UncoreBw);
-    mechanisms
+
+    match scenario {
+        None => mechanisms,
+        Some(Scenario::TMA) => mechanisms
+            .into_iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    Mechanism::FixedTopdown
+                        | Mechanism::ArmSlotsTopdown
+                        | Mechanism::AmdDispatchSlots
+                        | Mechanism::LbrCallstack
+                )
+            })
+            .collect(),
+        Some(Scenario::Snapshot) => mechanisms
+            .into_iter()
+            .filter(|m| matches!(m, Mechanism::LbrCallstack | Mechanism::UncoreBw))
+            .collect(),
+        Some(Scenario::Mem) => mechanisms
+            .into_iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    Mechanism::PebsMem
+                        | Mechanism::IbsOp
+                        | Mechanism::ArmSpe
+                        | Mechanism::LbrCallstack
+                )
+            })
+            .collect(),
+        Some(Scenario::Roofline) => mechanisms
+            .into_iter()
+            .filter(|m| matches!(m, Mechanism::UncoreBw | Mechanism::LbrCallstack))
+            .collect(),
+    }
 }
 
 fn mechanism_check(mechanism: Mechanism, caps: &Capabilities) -> Check {
@@ -430,40 +469,64 @@ struct HostProbe {
 }
 
 impl HostProbe {
-    fn measure() -> Self {
+    fn measure(scenario: Option<Scenario>) -> Self {
+        let scenarios: Vec<Scenario> = match scenario {
+            Some(s) => vec![s],
+            None => vec![Scenario::Snapshot, Scenario::TMA],
+        };
+        let mut groups = Vec::new();
+        for target in scenarios {
+            if target == Scenario::TMA && libprof::tma_scenario().is_none() {
+                continue;
+            }
+            let counters = crate::source::scenario_counters(target);
+            let probe = probe_sampling_group(&counters, 200).map_err(|error| error.to_string());
+            groups.push((target, probe));
+        }
         HostProbe {
             max_sample_rate: std::fs::read_to_string("/proc/sys/kernel/perf_event_max_sample_rate")
                 .ok()
                 .and_then(|value| value.trim().parse().ok()),
-            groups: [Scenario::Snapshot, Scenario::TMA]
-                .into_iter()
-                .map(|scenario| {
-                    let counters = crate::source::scenario_counters(scenario);
-                    let probe =
-                        probe_sampling_group(&counters, 200).map_err(|error| error.to_string());
-                    (scenario, probe)
-                })
-                .collect(),
+            groups,
         }
     }
 }
 
-fn checks(caps: &Capabilities, tooling: &Tooling, host: &HostProbe) -> Vec<Check> {
+fn checks(
+    caps: &Capabilities,
+    tooling: &Tooling,
+    host: &HostProbe,
+    scenario: Option<Scenario>,
+) -> Vec<Check> {
     let mut checks = vec![
         paranoid_check(caps),
-        hardware_counter_check(caps),
+        hardware_counter_check(caps, scenario),
         sample_rate_ceiling_check(host.max_sample_rate),
     ];
     checks.extend(
         host.groups
             .iter()
-            .map(|(scenario, probe)| sampling_group_check(*scenario, probe)),
+            .map(|(target, probe)| sampling_group_check(*target, probe)),
     );
+    if matches!(scenario, None | Some(Scenario::TMA)) && libprof::tma_scenario().is_none() {
+        checks.push(check(
+            "sampling group (tma)",
+            "no TMA model defined for this CPU family",
+            if scenario == Some(Scenario::TMA) {
+                Severity::Blocker
+            } else {
+                Severity::Info
+            },
+            "use `mperf record -s snapshot` on this CPU",
+        ));
+    }
     checks.push(kernel_symbol_check(caps));
     checks.push(nmi_watchdog_check(caps));
-    checks.extend(bpf_checks(caps, tooling));
+    if matches!(scenario, None | Some(Scenario::Snapshot)) {
+        checks.extend(bpf_checks(caps, tooling));
+    }
     checks.extend(
-        applicable_mechanisms(caps)
+        applicable_mechanisms(caps, scenario)
             .into_iter()
             .map(|mechanism| mechanism_check(mechanism, caps)),
     );
@@ -487,8 +550,8 @@ fn render(checks: &[Check]) -> Table {
 }
 
 /// Diagnose this host's profiling readiness. Exits with a nonzero status when
-/// any check is a blocker.
-pub fn do_doctor() -> Result<()> {
+/// any check is a blocker for the requested scope.
+pub fn do_doctor(scenario: Option<Scenario>) -> Result<()> {
     let caps = libprof::capabilities();
     let (vendor, model) = libprof::host_cpu_description();
     let cpu = if model.starts_with(&vendor) {
@@ -496,10 +559,18 @@ pub fn do_doctor() -> Result<()> {
     } else {
         format!("{vendor} {model}")
     };
-    let checks = checks(&caps, &Tooling::probe(), &HostProbe::measure());
+    let checks = checks(
+        &caps,
+        &Tooling::probe(),
+        &HostProbe::measure(scenario),
+        scenario,
+    );
 
+    let scope = scenario
+        .map(|s| format!(" [scenario: {}]", format!("{s:?}").to_lowercase()))
+        .unwrap_or_default();
     println!(
-        "mperf doctor - {cpu} ({}), kernel {}\n",
+        "mperf doctor{scope} - {cpu} ({}), kernel {}\n",
         caps.arch,
         caps.kernel_version.as_deref().unwrap_or("unknown")
     );

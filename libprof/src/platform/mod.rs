@@ -117,6 +117,73 @@ pub fn page_size() -> f64 {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as f64
 }
 
+/// RAII guard that catches `SIGINT` and `SIGTERM` via an async-signal-safe
+/// atomic flag so recordings and stat sessions can stop counters and flush
+/// results cleanly instead of exiting abruptly.
+pub struct InterruptGuard {
+    #[cfg(unix)]
+    prev_sigint: libc::sigaction,
+    #[cfg(unix)]
+    prev_sigterm: libc::sigaction,
+}
+
+#[cfg(unix)]
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_interrupt_signal(_sig: libc::c_int) {
+    INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+impl InterruptGuard {
+    /// Install `SIGINT` and `SIGTERM` handlers and clear any prior flag.
+    pub fn install() -> Self {
+        #[cfg(unix)]
+        unsafe {
+            INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handle_interrupt_signal as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+
+            let mut prev_sigint: libc::sigaction = std::mem::zeroed();
+            let mut prev_sigterm: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGINT, &action, &mut prev_sigint);
+            libc::sigaction(libc::SIGTERM, &action, &mut prev_sigterm);
+            InterruptGuard {
+                prev_sigint,
+                prev_sigterm,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            InterruptGuard {}
+        }
+    }
+
+    /// Whether `SIGINT` or `SIGTERM` has been received since installation.
+    pub fn is_interrupted(&self) -> bool {
+        #[cfg(unix)]
+        {
+            INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            libc::sigaction(libc::SIGINT, &self.prev_sigint, std::ptr::null_mut());
+            libc::sigaction(libc::SIGTERM, &self.prev_sigterm, std::ptr::null_mut());
+        }
+    }
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod unsupported {
     use super::{ProcessContext, ProcessIo, ProcessStat};

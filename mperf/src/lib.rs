@@ -37,7 +37,11 @@ struct Cli {
 enum Commands {
     List,
     /// Diagnose this host's profiling readiness.
-    Doctor,
+    Doctor {
+        /// Restrict readiness checks to one scenario.
+        #[arg(short, long)]
+        scenario: Option<Scenario>,
+    },
     Stat {
         #[arg(short, long)]
         pid: Option<u32>,
@@ -50,6 +54,9 @@ enum Commands {
         /// Maximum Top-down tree level to display (default: 1).
         #[arg(short = 'l', long, default_value_t = 1)]
         level: u8,
+        /// Stop collecting stats after this duration (for example `1s` or `500ms`).
+        #[arg(long, value_parser = parse_duration)]
+        duration: Option<std::time::Duration>,
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -78,9 +85,12 @@ enum Commands {
         output_directory: String,
         #[arg(short, long)]
         pid: Option<u32>,
-        /// Stop a snapshot after this duration (for example `10s` or `2m`).
+        /// Stop a recording after this duration (for example `10s` or `2m`).
         #[arg(long, value_parser = parse_duration)]
         duration: Option<std::time::Duration>,
+        /// User stack dump size per sample for DWARF unwinding (for example `32k` or `16384`).
+        #[arg(long, value_parser = parse_stack_size)]
+        stack_size: Option<u32>,
         /// Capture libc allocation lifetimes; sample only stack attribution.
         #[arg(long, value_enum)]
         allocations: Option<source::AllocationMode>,
@@ -137,6 +147,40 @@ fn parse_duration(value: &str) -> std::result::Result<std::time::Duration, Strin
     Ok(std::time::Duration::from_secs_f64(number * multiplier))
 }
 
+fn parse_stack_size(value: &str) -> std::result::Result<u32, String> {
+    let trimmed = value.trim();
+    let (number, multiplier) = if let Some(v) = trimmed
+        .strip_suffix("KiB")
+        .or_else(|| trimmed.strip_suffix("kib"))
+        .or_else(|| trimmed.strip_suffix("KB"))
+        .or_else(|| trimmed.strip_suffix("kb"))
+        .or_else(|| trimmed.strip_suffix('K'))
+        .or_else(|| trimmed.strip_suffix('k'))
+    {
+        (v, 1024_u64)
+    } else if let Some(v) = trimmed
+        .strip_suffix('B')
+        .or_else(|| trimmed.strip_suffix('b'))
+    {
+        (v, 1_u64)
+    } else {
+        (trimmed, 1_u64)
+    };
+    let parsed = number
+        .parse::<u64>()
+        .map_err(|_| format!("invalid stack size '{value}'"))?;
+    let bytes = parsed
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("stack size '{value}' is too large"))?;
+    if bytes == 0 || bytes > 65_528 || !bytes.is_multiple_of(8) {
+        return Err(
+            "stack size must be a positive multiple of 8 bytes and at most 65528 bytes (e.g. 16k, 32k)"
+                .to_string(),
+        );
+    }
+    Ok(bytes as u32)
+}
+
 /// Parse the command line and run the miniperf application.
 pub async fn run() -> Result<()> {
     let args = Cli::parse();
@@ -147,9 +191,10 @@ pub async fn run() -> Result<()> {
             events,
             topdown,
             level,
+            duration,
             command,
-        } => do_stat(pid, command, events, topdown.then_some(level)),
-        Commands::Doctor => do_doctor(),
+        } => do_stat(pid, command, events, topdown.then_some(level), duration),
+        Commands::Doctor { scenario } => do_doctor(scenario),
         Commands::List => {
             let events = libprof::list_supported_counters(libprof::DriverKind::Default);
             for event in events {
@@ -168,6 +213,7 @@ pub async fn run() -> Result<()> {
             output_directory,
             pid,
             duration,
+            stack_size,
             allocations,
             command,
         } => {
@@ -201,9 +247,12 @@ pub async fn run() -> Result<()> {
                 &output_directory,
                 pid,
                 command,
-                roofline,
-                duration,
-                allocations,
+                record::RecordOptions {
+                    roofline,
+                    duration,
+                    stack_size,
+                    allocations,
+                },
             )
             .await;
             // Without info.json there is no recording here, only whatever

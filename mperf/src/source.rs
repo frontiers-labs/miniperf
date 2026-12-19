@@ -106,6 +106,11 @@ impl ResolvedPass {
         self.pmu.lowered_sample_rate()
     }
 
+    /// Number of sampling records reported lost by the kernel during the pass.
+    pub fn lost_samples(&self) -> u64 {
+        self.pmu.lost_samples()
+    }
+
     /// Counters the pass's PMU sampling source actually opened.
     pub fn recorded_counters(&self) -> Vec<(mperf_data::EventType, String)> {
         self.pmu
@@ -166,15 +171,15 @@ pub fn resolve_fidelity(scenario: Scenario) -> mperf_data::CaptureFidelity {
 }
 
 /// The PMU sampling source a scenario records with.
-pub fn pmu_sampling_source(scenario: Scenario) -> PmuSamplingSource {
+pub fn pmu_sampling_source(scenario: Scenario, stack_size: Option<u32>) -> PmuSamplingSource {
     let source = PmuSamplingSource::new(scenario_counters(scenario));
-    match scenario {
+    let source = match scenario {
         Scenario::Snapshot => source
             .sample_freq(SNAPSHOT_SAMPLE_FREQUENCY_HZ)
-            .stack_dump_size(2 * 1024),
+            .stack_dump_size(16 * 1024),
         // A formula is evaluated over the samples of one group, so the
         // driver has to know which events each formula reads.
-        Scenario::TMA => source.co_scheduled(
+        Scenario::TMA => source.stack_dump_size(32 * 1024).co_scheduled(
             libprof::tma_scenario()
                 .iter()
                 .flat_map(|scenario| &scenario.groups)
@@ -189,6 +194,11 @@ pub fn pmu_sampling_source(scenario: Scenario) -> PmuSamplingSource {
                 .collect(),
         ),
         _ => source,
+    };
+    if let Some(bytes) = stack_size {
+        source.stack_dump_size(bytes)
+    } else {
+        source
     }
 }
 

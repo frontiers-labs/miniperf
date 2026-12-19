@@ -73,7 +73,7 @@ fn main() -> anyhow::Result<()> {
         .process(Some(&process))
         .build()?;
     counting.start()?;
-    process.cont();
+    process.cont()?;
     std::thread::sleep(std::time::Duration::from_millis(millis));
     unsafe { libc::kill(process.pid(), libc::SIGKILL) };
     let _ = process.wait();

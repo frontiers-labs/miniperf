@@ -694,6 +694,7 @@ impl CountingDriver for KPerfCountingDriver {
                 if let Some((value, quality)) = process_counter(&handle.counter, &before, &after) {
                     entries.push(CounterEntry {
                         core: None,
+                        group: None,
                         counter: handle.counter.clone(),
                         value: CounterValue {
                             value,
@@ -706,6 +707,7 @@ impl CountingDriver for KPerfCountingDriver {
                 if let Some((value, scaling)) = self.estimated_counter(&handle.counter) {
                     entries.push(CounterEntry {
                         core: None,
+                        group: None,
                         counter: handle.counter.clone(),
                         value: CounterValue {
                             value,
@@ -745,6 +747,7 @@ impl CountingDriver for KPerfCountingDriver {
 
             entries.push(CounterEntry {
                 core: None,
+                group: None,
                 counter: handle.counter.clone(),
                 value: CounterValue {
                     value,

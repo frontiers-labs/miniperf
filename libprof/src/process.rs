@@ -1,5 +1,7 @@
 use std::cell::Cell;
 use std::ffi::CString;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug)]
 /// A child process suspended before `execve` so counters can be attached.
@@ -7,6 +9,8 @@ pub struct Process {
     pid: i32,
     #[cfg(not(target_os = "macos"))]
     write_fd: Cell<Option<libc::c_int>>,
+    #[cfg(not(target_os = "macos"))]
+    err_read_fd: Cell<Option<libc::c_int>>,
     /// Set once the child has been observed to exit (via `wait`). Until the
     /// process is reaped it lingers as a zombie, which keeps its accounting
     /// (e.g. `proc_pid_rusage` cycles/instructions) queryable by a counting
@@ -14,6 +18,74 @@ pub struct Process {
     exited: Cell<bool>,
     reaped: Cell<bool>,
     exit_code: Cell<Option<i32>>,
+    cpu_times: Cell<Option<(Duration, Duration)>>,
+}
+
+/// Resolve a program name before spawning.
+///
+/// Bare names (containing no `/`) are searched along `PATH`, returning a clear
+/// `NotFound` error before any perf counters are opened. Explicit paths are
+/// checked for existence so missing binaries fail fast with a clean error.
+fn resolve_executable(program: &str) -> Result<PathBuf, std::io::Error> {
+    if program.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "executable name is empty",
+        ));
+    }
+    if program.contains('/') {
+        let path = PathBuf::from(program);
+        let meta = std::fs::metadata(&path).map_err(|err| {
+            std::io::Error::new(err.kind(), format!("cannot execute '{program}': {err}"))
+        })?;
+        if meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("cannot execute '{program}': is a directory"),
+            ));
+        }
+        return Ok(path);
+    }
+
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("command '{program}' not found (PATH is unset)"),
+        ));
+    };
+
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = if dir.as_os_str().is_empty() {
+            Path::new(".").join(program)
+        } else {
+            dir.join(program)
+        };
+        if !candidate.is_file() {
+            continue;
+        }
+        if let Ok(c_path) = CString::new(candidate.as_os_str().as_encoded_bytes()) {
+            if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0 {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("command '{program}' not found in PATH"),
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_cloexec(fd: libc::c_int) -> Result<(), std::io::Error> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 impl Process {
@@ -42,7 +114,9 @@ impl Process {
             ));
         }
 
-        let prog = CString::new(args[0].as_str())?;
+        let resolved = resolve_executable(&args[0])?;
+        let prog = CString::new(resolved.as_os_str().as_encoded_bytes())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let c_args: Vec<CString> = args
             .iter()
             .map(|arg| CString::new(arg.as_str()))
@@ -98,6 +172,7 @@ impl Process {
             exited: Cell::new(false),
             reaped: Cell::new(false),
             exit_code: Cell::new(None),
+            cpu_times: Cell::new(None),
         })
     }
 
@@ -110,10 +185,12 @@ impl Process {
             ));
         }
 
+        let resolved = resolve_executable(&args[0])?;
+
         // Prepare all CStrings and pointer arrays in the parent before fork() so
         // the child executes only async-signal-safe operations and never allocates,
         // panics, or returns Err into parent code.
-        let prog = CString::new(args[0].as_str())
+        let prog = CString::new(resolved.as_os_str().as_encoded_bytes())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let c_args: Vec<CString> = args
             .iter()
@@ -148,9 +225,8 @@ impl Process {
         if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } == -1 {
             return Err(std::io::Error::last_os_error());
         }
-
-        let child_pid = unsafe { libc::fork() };
-        if child_pid == -1 {
+        let mut err_fds: [libc::c_int; 2] = [-1; 2];
+        if unsafe { libc::pipe(err_fds.as_mut_ptr()) } == -1 {
             let err = std::io::Error::last_os_error();
             unsafe {
                 libc::close(pipe_fds[0]);
@@ -158,10 +234,34 @@ impl Process {
             }
             return Err(err);
         }
+        for fd in [pipe_fds[0], pipe_fds[1], err_fds[0], err_fds[1]] {
+            if let Err(err) = set_cloexec(fd) {
+                unsafe {
+                    libc::close(pipe_fds[0]);
+                    libc::close(pipe_fds[1]);
+                    libc::close(err_fds[0]);
+                    libc::close(err_fds[1]);
+                }
+                return Err(err);
+            }
+        }
+
+        let child_pid = unsafe { libc::fork() };
+        if child_pid == -1 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(pipe_fds[0]);
+                libc::close(pipe_fds[1]);
+                libc::close(err_fds[0]);
+                libc::close(err_fds[1]);
+            }
+            return Err(err);
+        }
 
         if child_pid == 0 {
             unsafe {
                 libc::close(pipe_fds[1]);
+                libc::close(err_fds[0]);
             }
 
             // Format MPERF_PROFILE_ROOT_PID=<getpid()> into a fixed stack buffer
@@ -219,23 +319,32 @@ impl Process {
 
             unsafe {
                 libc::execve(prog.as_ptr(), c_arg_ptrs.as_ptr(), c_env_ptrs.as_ptr());
-                let msg = b"execve failed\n";
+                let errno = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::ENOENT);
+                let bytes = errno.to_ne_bytes();
                 let _ = libc::write(
-                    libc::STDERR_FILENO,
-                    msg.as_ptr().cast::<libc::c_void>(),
-                    msg.len(),
+                    err_fds[1],
+                    bytes.as_ptr().cast::<libc::c_void>(),
+                    bytes.len(),
                 );
+                libc::close(err_fds[1]);
                 libc::_exit(127);
             }
         }
 
-        unsafe { libc::close(pipe_fds[0]) };
+        unsafe {
+            libc::close(pipe_fds[0]);
+            libc::close(err_fds[1]);
+        }
         Ok(Process {
             pid: child_pid,
             write_fd: Cell::new(Some(pipe_fds[1])),
+            err_read_fd: Cell::new(Some(err_fds[0])),
             exited: Cell::new(false),
             reaped: Cell::new(false),
             exit_code: Cell::new(None),
+            cpu_times: Cell::new(None),
         })
     }
 
@@ -244,35 +353,86 @@ impl Process {
         self.pid
     }
 
-    /// Releases the child to execute its configured command.
-    pub fn cont(&self) {
+    /// Releases the child to execute its configured command and verifies that
+    /// `execve` succeeded.
+    pub fn cont(&self) -> Result<(), std::io::Error> {
         #[cfg(target_os = "macos")]
-        unsafe {
-            libc::kill(self.pid, libc::SIGCONT);
+        {
+            if unsafe { libc::kill(self.pid, libc::SIGCONT) } == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
         }
 
         #[cfg(not(target_os = "macos"))]
-        if let Some(fd) = self.write_fd.take() {
-            unsafe {
-                let _ = libc::write(fd, [1u8].as_ptr().cast::<libc::c_void>(), 1);
-                libc::close(fd);
+        {
+            if let Some(fd) = self.write_fd.take() {
+                unsafe {
+                    let _ = libc::write(fd, [1u8].as_ptr().cast::<libc::c_void>(), 1);
+                    libc::close(fd);
+                }
             }
+            if let Some(err_fd) = self.err_read_fd.take() {
+                let mut buf = [0u8; std::mem::size_of::<libc::c_int>()];
+                let mut filled = 0usize;
+                loop {
+                    let n = unsafe {
+                        libc::read(
+                            err_fd,
+                            buf[filled..].as_mut_ptr().cast::<libc::c_void>(),
+                            buf.len() - filled,
+                        )
+                    };
+                    if n > 0 {
+                        filled += n as usize;
+                        if filled == buf.len() {
+                            break;
+                        }
+                    } else if n == 0 {
+                        break;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        unsafe { libc::close(err_fd) };
+                        return Err(err);
+                    }
+                }
+                unsafe { libc::close(err_fd) };
+                if filled == buf.len() {
+                    let errno = libc::c_int::from_ne_bytes(buf);
+                    let _ = self.wait();
+                    self.reap();
+                    return Err(std::io::Error::from_raw_os_error(errno));
+                }
+            }
+            Ok(())
         }
     }
 
     /// Block until the child exits, but leave it unreaped (a zombie) so that its
     /// final resource accounting stays queryable. Reaping happens on drop.
     pub fn wait(&self) -> Result<(), std::io::Error> {
+        if self.exited.get() {
+            return Ok(());
+        }
         unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
-            if libc::waitid(
-                libc::P_PID,
-                self.pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            ) == -1
-            {
-                return Err(std::io::Error::last_os_error());
+            loop {
+                if libc::waitid(
+                    libc::P_PID,
+                    self.pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                ) == 0
+                {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINTR) {
+                    return Err(err);
+                }
             }
             let status = info.si_status();
             self.exit_code
@@ -327,12 +487,32 @@ impl Process {
         self.exit_code.get()
     }
 
+    /// Reap an exited child and return its `(user_time, sys_time)` from `wait4`.
+    /// Call only after drivers have stopped reading the child's accounting.
+    pub fn finish_and_cpu_times(&self) -> Option<(Duration, Duration)> {
+        if let Some(times) = self.cpu_times.get() {
+            return Some(times);
+        }
+        if !self.exited.get() {
+            return None;
+        }
+        self.reap();
+        self.cpu_times.get()
+    }
+
     /// Reap the child if it has exited, releasing the zombie. Idempotent.
     fn reap(&self) {
         #[cfg(not(target_os = "macos"))]
-        if let Some(fd) = self.write_fd.take() {
-            unsafe {
-                libc::close(fd);
+        {
+            if let Some(fd) = self.write_fd.take() {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            if let Some(fd) = self.err_read_fd.take() {
+                unsafe {
+                    libc::close(fd);
+                }
             }
         }
         if self.reaped.get() {
@@ -347,11 +527,23 @@ impl Process {
             }
         }
         let mut status: libc::c_int = 0;
-        let rc = unsafe { libc::waitpid(self.pid, &mut status, 0) };
-        if rc == self.pid || rc == -1 {
+        let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::wait4(self.pid, &mut status, 0, &mut rusage) };
+        if rc == self.pid {
+            let utime = timeval_to_duration(rusage.ru_utime);
+            let stime = timeval_to_duration(rusage.ru_stime);
+            self.cpu_times.set(Some((utime, stime)));
+            self.reaped.set(true);
+        } else if rc == -1 {
             self.reaped.set(true);
         }
     }
+}
+
+fn timeval_to_duration(tv: libc::timeval) -> Duration {
+    let secs = tv.tv_sec.max(0) as u64;
+    let micros = tv.tv_usec.max(0) as u32;
+    Duration::new(secs, micros.saturating_mul(1_000))
 }
 
 impl Drop for Process {

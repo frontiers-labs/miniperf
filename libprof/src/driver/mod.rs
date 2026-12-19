@@ -86,6 +86,11 @@ pub trait SamplingDriver {
         None
     }
 
+    /// Number of records reported lost by the kernel ring buffer.
+    fn lost_samples(&self) -> u64 {
+        0
+    }
+
     /// Starts sampling and forwards records to `callback`.
     fn start(&mut self, sink: Arc<dyn Sink>) -> Result<(), Error>;
 
@@ -111,6 +116,9 @@ pub struct CounterEntry {
     /// The core cluster this value came from. `None` on homogeneous systems and
     /// for software counters, which are not PMU-specific.
     pub core: Option<CoreId>,
+    /// Co-scheduled perf event group index when counters were read as groups.
+    /// Counters with the same `group` share one `time_running` domain.
+    pub group: Option<usize>,
     /// Counter that produced this entry.
     pub counter: Counter,
     /// Measured value and scale.
@@ -126,7 +134,9 @@ pub struct CounterResult {
 /// Builder for a counting driver.
 pub struct CountingDriverBuilder {
     counters: Vec<Counter>,
+    co_scheduled: Vec<CoScheduled>,
     pid: Option<i32>,
+    enable_on_exec: bool,
     kind: DriverKind,
     pinned: bool,
 }
@@ -149,6 +159,7 @@ pub struct SamplingDriverBuilder {
     co_scheduled: Vec<CoScheduled>,
     sample_freq: u64,
     pid: Option<i32>,
+    enable_on_exec: bool,
     prefer_raw_events: bool,
     kind: DriverKind,
     unwind_mode: UnwindMode,
@@ -237,7 +248,9 @@ impl CountingDriverBuilder {
     pub fn new() -> Self {
         CountingDriverBuilder {
             counters: vec![],
+            co_scheduled: vec![],
             pid: None,
+            enable_on_exec: false,
             kind: DriverKind::Default,
             pinned: true,
         }
@@ -249,9 +262,17 @@ impl CountingDriverBuilder {
         self
     }
 
+    /// Names counter sets that formulas read together so each set is opened in
+    /// one perf event group sharing a single `time_running` domain.
+    pub fn co_scheduled(mut self, sets: &[CoScheduled]) -> Self {
+        self.co_scheduled = sets.to_vec();
+        self
+    }
+
     /// Selects a child process, or the current thread when `None`.
     pub fn process(mut self, process: Option<&Process>) -> Self {
         self.pid = process.map(|p| p.pid());
+        self.enable_on_exec = process.is_some();
         self
     }
 
@@ -262,6 +283,7 @@ impl CountingDriverBuilder {
         // not silently replace that child with PID 0 (the profiler itself).
         if pid.is_some() {
             self.pid = pid;
+            self.enable_on_exec = false;
         }
         self
     }
@@ -273,7 +295,9 @@ impl CountingDriverBuilder {
                 if self.kind == DriverKind::Default || self.kind == DriverKind::Perf {
                     return Ok(Box::new(PerfCountingDriver::new(
                         self.counters,
+                        &self.co_scheduled,
                         self.pid,
+                        self.enable_on_exec,
                         self.pinned,
                     )?));
                 }
@@ -304,10 +328,11 @@ impl SamplingDriverBuilder {
             co_scheduled: vec![],
             sample_freq: crate::DEFAULT_SAMPLE_FREQUENCY_HZ,
             pid: None,
+            enable_on_exec: false,
             prefer_raw_events: true,
             kind: DriverKind::Default,
             unwind_mode: UnwindMode::Dwarf,
-            stack_dump_size: 8 * 1024,
+            stack_dump_size: 32 * 1024,
             precise_ip: false,
             lbr_callstack: false,
         }
@@ -335,12 +360,14 @@ impl SamplingDriverBuilder {
     /// Attaches sampling to a suspended child process.
     pub fn process(mut self, process: &Process) -> Self {
         self.pid = Some(process.pid());
+        self.enable_on_exec = true;
         self
     }
 
     /// Attaches sampling to an already-running process.
     pub fn pid(mut self, pid: i32) -> Self {
         self.pid = Some(pid);
+        self.enable_on_exec = false;
         self
     }
 
@@ -406,6 +433,7 @@ impl SamplingDriverBuilder {
                                 ..options
                             },
                             self.pid,
+                            self.enable_on_exec,
                             self.prefer_raw_events,
                         ),
                     )?;
@@ -526,7 +554,10 @@ impl CounterResult {
     }
 
     /// Faithful total for a counter, summed across every core it was measured
-    /// on. On a homogeneous system this is simply the single value.
+    /// on. On a homogeneous system this is simply the single value. When the
+    /// same counter was repeated across multiple co-scheduled groups on the
+    /// same core, the group with the lowest multiplexing scale (most running
+    /// time) is selected rather than double-counting it.
     pub fn get(&self, kind: Counter) -> Option<CounterValue> {
         let matching: SmallVec<[&CounterEntry; 8]> =
             self.entries.iter().filter(|e| e.counter == kind).collect();
@@ -535,14 +566,59 @@ impl CounterResult {
             return None;
         }
 
-        let value = matching.iter().map(|e| e.value.value).sum();
-        let scaling = matching.iter().map(|e| e.value.scaling).sum::<f64>() / matching.len() as f64;
+        let mut per_core: SmallVec<[&CounterEntry; 8]> = SmallVec::new();
+        for entry in matching {
+            if let Some(existing) = per_core.iter_mut().find(|other| other.core == entry.core) {
+                if entry.value.scaling < existing.value.scaling {
+                    *existing = entry;
+                }
+            } else {
+                per_core.push(entry);
+            }
+        }
+
+        let value = per_core.iter().map(|e| e.value.value).sum();
+        let scaling = per_core.iter().map(|e| e.value.scaling).sum::<f64>() / per_core.len() as f64;
+        let quality = if per_core
+            .iter()
+            .any(|e| e.value.quality == MeasurementQuality::Estimated)
+        {
+            MeasurementQuality::Estimated
+        } else if per_core
+            .iter()
+            .any(|e| e.value.quality == MeasurementQuality::Scaled)
+        {
+            MeasurementQuality::Scaled
+        } else {
+            MeasurementQuality::Exact
+        };
 
         Some(CounterValue {
             value,
             scaling,
-            quality: MeasurementQuality::Exact,
+            quality,
         })
+    }
+
+    /// Distinct co-scheduled group indices present in this result, in order.
+    pub fn group_ids(&self) -> Vec<usize> {
+        let mut groups = Vec::new();
+        for entry in &self.entries {
+            if let Some(group) = entry.group {
+                if !groups.contains(&group) {
+                    groups.push(group);
+                }
+            }
+        }
+        groups
+    }
+
+    /// Entries measured together inside one co-scheduled perf event group.
+    pub fn group_entries(&self, group: usize) -> Vec<&CounterEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.group == Some(group))
+            .collect()
     }
 
     /// Value of a counter on one specific core.
