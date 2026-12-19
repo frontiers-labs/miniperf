@@ -1,7 +1,8 @@
 use std::{ffi::CStr, sync::atomic::AtomicU64};
 
 use perf_event_open_sys::bindings::{
-    perf_event_header, perf_event_mmap_page, PERF_RECORD_LOST, PERF_RECORD_MMAP, PERF_RECORD_SAMPLE,
+    perf_event_header, perf_event_mmap_page, PERF_RECORD_FORK, PERF_RECORD_LOST, PERF_RECORD_MMAP,
+    PERF_RECORD_MMAP2, PERF_RECORD_SAMPLE,
 };
 use pmu_data::perf_math::{
     read_u64_ne as read_u64, sample_branch_stack_range, sample_callchain_range, sample_values_range,
@@ -72,6 +73,10 @@ pub enum MmapRecord {
         offset: u64,
         filename: String,
     },
+    Fork {
+        pid: u32,
+        ppid: u32,
+    },
     Lost {
         count: u64,
     },
@@ -108,6 +113,33 @@ struct ProcMmap {
     len: u64,
     pgoff: u64,
     // Filename
+}
+
+#[repr(C)]
+struct ProcMmap2 {
+    header: perf_event_header,
+    pid: u32,
+    tid: u32,
+    addr: u64,
+    len: u64,
+    pgoff: u64,
+    maj: u32,
+    min: u32,
+    ino: u64,
+    ino_generation: u64,
+    prot: u32,
+    flags: u32,
+    // Filename
+}
+
+#[repr(C)]
+struct ForkRecord {
+    header: perf_event_header,
+    pid: u32,
+    ppid: u32,
+    tid: u32,
+    ptid: u32,
+    time: u64,
 }
 
 #[repr(C)]
@@ -295,6 +327,28 @@ impl Iterator for Records {
                 }
                 None => MmapRecord::Unknown,
             },
+            PERF_RECORD_MMAP2 => match ProcMmap2::read_from_bytes(&record_buf) {
+                Some(mmap_record)
+                    if mmap_record.prot == 0
+                        || (mmap_record.prot & (libc::PROT_EXEC as u32)) != 0 =>
+                {
+                    let filename = ProcMmap2::filename(&record_buf);
+                    MmapRecord::Address {
+                        pid: mmap_record.pid,
+                        start: mmap_record.addr,
+                        len: mmap_record.len,
+                        offset: mmap_record.pgoff,
+                        filename,
+                    }
+                }
+                _ => MmapRecord::Unknown,
+            },
+            PERF_RECORD_FORK => ForkRecord::read_from_bytes(&record_buf)
+                .map(|record| MmapRecord::Fork {
+                    pid: record.pid,
+                    ppid: record.ppid,
+                })
+                .unwrap_or(MmapRecord::Unknown),
             PERF_RECORD_LOST => LostRecord::read_from_bytes(&record_buf)
                 .map(|record| MmapRecord::Lost { count: record.lost })
                 .unwrap_or(MmapRecord::Unknown),
@@ -648,6 +702,38 @@ impl ProcMmap {
             Ok(cstr) => cstr.to_string_lossy().into_owned(),
             Err(_) => String::new(),
         }
+    }
+}
+
+impl ProcMmap2 {
+    fn read_from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < std::mem::size_of::<Self>() {
+            return None;
+        }
+
+        Some(unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const Self) })
+    }
+
+    fn filename(bytes: &[u8]) -> String {
+        let start = std::mem::size_of::<Self>();
+        if bytes.len() <= start {
+            return String::new();
+        }
+
+        match CStr::from_bytes_until_nul(&bytes[start..]) {
+            Ok(cstr) => cstr.to_string_lossy().into_owned(),
+            Err(_) => String::new(),
+        }
+    }
+}
+
+impl ForkRecord {
+    fn read_from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < std::mem::size_of::<Self>() {
+            return None;
+        }
+
+        Some(unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const Self) })
     }
 }
 

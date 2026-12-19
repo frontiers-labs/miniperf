@@ -519,8 +519,9 @@ COMMON DATASETS
   snapshot_findings      Ranked USE findings and next-measurement guidance
   snapshot_collectors    Collector availability, provenance, and remediation
   capture_fidelity       Chosen capture strategy and why better ones were rejected
-  mem_samples            Precise memory samples: data address, level, latency
-  alloc_site_memory      Miss counts and latency per allocation site
+  mem_samples            Precise memory samples: data address, level, latency (NULL if unmeasured)
+  mem_samples_summary    Latency p50/p95/avg and counts grouped by op, level, hit_miss
+  alloc_site_memory      Miss counts and p50/p95/avg latency per allocation site
   cacheline_contention   Cache lines shared across threads (false-sharing candidates)
 
 EXAMPLES

@@ -60,6 +60,15 @@ pub enum MeasurementQuality {
     Estimated,
 }
 
+/// Sampling cadence: either a target frequency in hertz or a fixed event period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleCadence {
+    /// Target interrupt frequency in hertz (capped safely by host limits).
+    Frequency(u64),
+    /// Fixed number of events between overflow samples (`sample_period`).
+    Period(u64),
+}
+
 /// Counting driver is used for simple collection of system's performance counters values. On Linux,
 /// counter multiplexing is supported.
 pub trait CountingDriver {
@@ -67,6 +76,14 @@ pub trait CountingDriver {
     fn start(&mut self) -> Result<(), Error>;
     /// Disables configured counters.
     fn stop(&mut self) -> Result<(), Error>;
+    /// Dynamically enables counters (for `--delay` / `--control` gating).
+    fn enable(&mut self) -> Result<(), Error> {
+        self.start()
+    }
+    /// Dynamically disables counters without shutting down the driver.
+    fn disable(&mut self) -> Result<(), Error> {
+        self.stop()
+    }
     /// Resets configured counter values to zero.
     fn reset(&mut self) -> Result<(), Error>;
     /// Reads the current counter values.
@@ -93,6 +110,20 @@ pub trait SamplingDriver {
 
     /// Starts sampling and forwards records to `callback`.
     fn start(&mut self, sink: Arc<dyn Sink>) -> Result<(), Error>;
+
+    /// Dynamically enables sampling counters while the reader thread is running.
+    fn enable(&mut self) -> Result<(), Error> {
+        Err(Error::InvalidConfiguration(
+            "dynamic enable is not supported by this sampling driver".to_owned(),
+        ))
+    }
+
+    /// Dynamically disables (pauses) sampling counters without stopping the reader thread.
+    fn disable(&mut self) -> Result<(), Error> {
+        Err(Error::InvalidConfiguration(
+            "dynamic disable is not supported by this sampling driver".to_owned(),
+        ))
+    }
 
     /// Stops sampling, drains pending records, and joins the reader thread.
     fn stop(&mut self) -> Result<(), Error>;
@@ -137,6 +168,7 @@ pub struct CountingDriverBuilder {
     co_scheduled: Vec<CoScheduled>,
     pid: Option<i32>,
     enable_on_exec: bool,
+    start_disabled: bool,
     kind: DriverKind,
     pinned: bool,
 }
@@ -157,9 +189,10 @@ pub struct CoScheduled {
 pub struct SamplingDriverBuilder {
     counters: Vec<Counter>,
     co_scheduled: Vec<CoScheduled>,
-    sample_freq: u64,
+    cadence: SampleCadence,
     pid: Option<i32>,
     enable_on_exec: bool,
+    start_disabled: bool,
     prefer_raw_events: bool,
     kind: DriverKind,
     unwind_mode: UnwindMode,
@@ -181,12 +214,22 @@ pub fn mem_sampling_driver(
     sample_freq: u64,
     stack_dump_size: u32,
     lbr_callstack: bool,
+    start_disabled: bool,
 ) -> Result<Box<dyn SamplingDriver>, Error> {
-    let _ = (pid, sample_freq, stack_dump_size, lbr_callstack);
+    let _ = (
+        pid,
+        sample_freq,
+        stack_dump_size,
+        lbr_callstack,
+        start_disabled,
+    );
     #[cfg(target_os = "linux")]
     {
         if perf::spe_pmu_path().is_some() {
-            return Ok(Box::new(perf::PerfSpeSamplingDriver::new(pid)?));
+            return Ok(Box::new(perf::PerfSpeSamplingDriver::new(
+                pid,
+                start_disabled,
+            )?));
         }
         #[cfg(target_arch = "x86_64")]
         {
@@ -203,6 +246,7 @@ pub fn mem_sampling_driver(
                 stack_dump_size,
                 dwarf,
                 lbr_callstack,
+                start_disabled,
             )?));
         }
     }
@@ -251,6 +295,7 @@ impl CountingDriverBuilder {
             co_scheduled: vec![],
             pid: None,
             enable_on_exec: false,
+            start_disabled: false,
             kind: DriverKind::Default,
             pinned: true,
         }
@@ -288,16 +333,25 @@ impl CountingDriverBuilder {
         self
     }
 
+    /// Keeps counters disabled across exec and `start()` until `enable()` is
+    /// called (for `--delay` and `--control` gating).
+    pub fn start_disabled(mut self, disabled: bool) -> Self {
+        self.start_disabled = disabled;
+        self
+    }
+
     /// Opens the configured counters and returns the native driver.
     pub fn build(self) -> Result<Box<dyn CountingDriver>, Error> {
         cfg_if::cfg_if! {
             if #[cfg(target_os="linux")] {
                 if self.kind == DriverKind::Default || self.kind == DriverKind::Perf {
+                    let enable_on_exec = self.enable_on_exec && !self.start_disabled;
                     return Ok(Box::new(PerfCountingDriver::new(
                         self.counters,
                         &self.co_scheduled,
                         self.pid,
-                        self.enable_on_exec,
+                        enable_on_exec,
+                        self.start_disabled,
                         self.pinned,
                     )?));
                 }
@@ -326,9 +380,10 @@ impl SamplingDriverBuilder {
         SamplingDriverBuilder {
             counters: vec![],
             co_scheduled: vec![],
-            sample_freq: crate::DEFAULT_SAMPLE_FREQUENCY_HZ,
+            cadence: SampleCadence::Frequency(crate::DEFAULT_SAMPLE_FREQUENCY_HZ),
             pid: None,
             enable_on_exec: false,
+            start_disabled: false,
             prefer_raw_events: true,
             kind: DriverKind::Default,
             unwind_mode: UnwindMode::Dwarf,
@@ -373,7 +428,26 @@ impl SamplingDriverBuilder {
 
     /// Sets the target interrupt frequency in hertz.
     pub fn sample_freq(mut self, sample_freq: u64) -> Self {
-        self.sample_freq = sample_freq;
+        self.cadence = SampleCadence::Frequency(sample_freq);
+        self
+    }
+
+    /// Sets a fixed event period between overflow samples (`-c`).
+    pub fn sample_period(mut self, period: u64) -> Self {
+        self.cadence = SampleCadence::Period(period);
+        self
+    }
+
+    /// Sets the sampling cadence (frequency or fixed period).
+    pub fn sample_cadence(mut self, cadence: SampleCadence) -> Self {
+        self.cadence = cadence;
+        self
+    }
+
+    /// Keeps sampling counters disabled across exec and `start()` until
+    /// `enable()` is called (for `--delay` and `--control` gating).
+    pub fn start_disabled(mut self, disabled: bool) -> Self {
+        self.start_disabled = disabled;
         self
     }
 
@@ -415,8 +489,9 @@ impl SamplingDriverBuilder {
         cfg_if::cfg_if! {
             if #[cfg(target_os="linux")] {
                 if self.kind == DriverKind::Default || self.kind == DriverKind::Perf {
+                    let enable_on_exec = self.enable_on_exec && !self.start_disabled;
                     let options = perf::SampleOptions {
-                        sample_freq: self.sample_freq,
+                        cadence: self.cadence,
                         unwind_mode: self.unwind_mode,
                         stack_dump_size: self.stack_dump_size,
                         precise_ip: self.precise_ip,
@@ -433,7 +508,8 @@ impl SamplingDriverBuilder {
                                 ..options
                             },
                             self.pid,
-                            self.enable_on_exec,
+                            enable_on_exec,
+                            self.start_disabled,
                             self.prefer_raw_events,
                         ),
                     )?;
@@ -441,9 +517,13 @@ impl SamplingDriverBuilder {
                 }
             } else if #[cfg(target_os="macos")] {
                 if self.kind == DriverKind::Default || self.kind == DriverKind::KPerf {
+                    let freq = match self.cadence {
+                        SampleCadence::Frequency(hz) => hz,
+                        SampleCadence::Period(_) => crate::DEFAULT_SAMPLE_FREQUENCY_HZ,
+                    };
                     return Ok(Box::new(KPerfSamplingDriver::new(
                         &self.counters,
-                        self.sample_freq,
+                        freq,
                         self.pid,
                     )?));
                 }

@@ -20,7 +20,29 @@ assert_sql "${dir}" "
                                                                    AS valid_stack_source,
          COUNT(*) FILTER (WHERE stack_truncated IS NULL) = 0       AS has_truncated_flag
   FROM pmu_counters"
-assert_sql "${dir}" "SELECT COUNT(*) > 0 AS has_hotspots FROM hotspots"
+assert_sql "${dir}" "
+  SELECT COUNT(*) > 0 AS has_hotspots,
+         COUNT(*) FILTER (WHERE outer_func_name IS NULL OR leaf_func_name IS NULL) = 0
+           AS has_outer_and_leaf
+  FROM hotspots"
+assert_sql "${dir}" "
+  SELECT COUNT(*) > 0 AS has_proc_map,
+         COUNT(*) FILTER (WHERE pid IS NULL OR outer_func_name IS NULL OR leaf_func_name IS NULL) = 0
+           AS has_pid_outer_leaf
+  FROM proc_map"
+assert_sql "${dir}" "
+  WITH ranked AS (
+    SELECT rank, resource, severity,
+           CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END AS tier
+    FROM snapshot_findings
+  )
+  SELECT COUNT(*) > 0 AS has_findings,
+         COUNT(*) FILTER (WHERE EXISTS (
+           SELECT 1 FROM ranked r2 WHERE r2.rank < ranked.rank AND r2.tier > ranked.tier
+         )) = 0 AS monotonic_severity_order,
+         COUNT(*) FILTER (WHERE resource = 'memory' AND severity = 'high') = 0
+           AS no_spurious_memory_alert
+  FROM ranked"
 assert_sql "${dir}" "
   SELECT COUNT(*) = 1                                         AS single_validity_row,
          MAX(total_samples) > 0                               AS has_total_samples,

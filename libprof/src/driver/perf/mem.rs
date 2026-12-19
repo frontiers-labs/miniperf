@@ -66,6 +66,7 @@ impl PerfMemSamplingDriver {
         stack_dump_size: u32,
         dwarf_mask: u64,
         branch_records: bool,
+        start_disabled: bool,
     ) -> Result<PerfMemSamplingDriver, Error> {
         // Same authoritative probe as the counter groups: ask the branch
         // recorder for its best mode and let the kernel refuse. The IBS PMU
@@ -77,7 +78,14 @@ impl PerfMemSamplingDriver {
         };
         let mut last = None;
         for mode in modes.iter().copied().map(Some).chain([None]) {
-            match Self::open(pid, sample_freq, stack_dump_size, dwarf_mask, mode) {
+            match Self::open(
+                pid,
+                sample_freq,
+                stack_dump_size,
+                dwarf_mask,
+                mode,
+                start_disabled,
+            ) {
                 Ok(driver) => return Ok(driver),
                 Err(error) => last = Some(error),
             }
@@ -93,6 +101,7 @@ impl PerfMemSamplingDriver {
         stack_dump_size: u32,
         dwarf_mask: u64,
         branch_mode: Option<BranchMode>,
+        start_disabled: bool,
     ) -> Result<PerfMemSamplingDriver, Error> {
         let cpus = target_allowed_cpus(pid)?;
         let mut candidates = Vec::new();
@@ -126,6 +135,7 @@ impl PerfMemSamplingDriver {
                 stack_dump_size,
                 dwarf_mask,
                 branch_mode,
+                start_disabled,
             );
             let opened = cpus
                 .iter()
@@ -294,6 +304,30 @@ impl SamplingDriver for PerfMemSamplingDriver {
         Ok(())
     }
 
+    fn enable(&mut self) -> Result<(), Error> {
+        for &fd in &self.fds {
+            if unsafe { sys::ioctls::ENABLE(fd, 0) } < 0 {
+                return Err(Error::perf_ioctl(
+                    "ENABLE",
+                    &Counter::Custom("precise_memory".to_owned()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn disable(&mut self) -> Result<(), Error> {
+        for &fd in &self.fds {
+            if unsafe { sys::ioctls::DISABLE(fd, 0) } < 0 {
+                return Err(Error::perf_ioctl(
+                    "DISABLE",
+                    &Counter::Custom("precise_memory".to_owned()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn stop(&mut self) -> Result<(), Error> {
         for &fd in &self.fds {
             unsafe { sys::ioctls::DISABLE(fd, 0) };
@@ -335,9 +369,10 @@ fn apply_memory_sampling_flags(
     stack_dump_size: u32,
     dwarf_mask: u64,
     branch_mode: Option<BranchMode>,
+    start_disabled: bool,
 ) {
     attr.size = std::mem::size_of::<perf_event_attr>() as u32;
-    attr.set_disabled(0);
+    attr.set_disabled(start_disabled.into());
     attr.set_exclude_kernel(1);
     attr.set_exclude_callchain_kernel(1);
     attr.set_exclude_hv(1);
@@ -347,6 +382,8 @@ fn apply_memory_sampling_flags(
     attr.sample_freq = sample_freq;
     attr.set_freq(1);
     attr.set_mmap(1);
+    attr.set_mmap2(1);
+    attr.set_task(1);
 
     // Field order below must match the layout `MemSampleFormat` parses.
     let mut sample_type = (PERF_SAMPLE_IP

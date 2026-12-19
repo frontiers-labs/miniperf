@@ -289,7 +289,9 @@ fn write_hotspots(tables: &Tables) -> Result<()> {
         "hotspots",
         &format!(
             "SELECT
-                proc_map.func_name AS func_name,
+                proc_map.outer_func_name AS func_name,
+                proc_map.outer_func_name AS outer_func_name,
+                MODE(proc_map.leaf_func_name) AS leaf_func_name,
                 SUM({cycles}) * 1.0 / {} AS total,
                 CAST(SUM({cycles}) AS BIGINT) AS cycles,
                 CAST(SUM({instructions}) AS BIGINT) AS instructions,
@@ -304,8 +306,9 @@ fn write_hotspots(tables: &Tables) -> Result<()> {
                 SUM({llc_misses} * 1.0 / pmu_counters.confidence) * 1.0
                     / SUM({instructions}) * 1000 AS cache_mpki
              FROM pmu_counters
-             INNER JOIN proc_map ON pmu_counters.ip = proc_map.ip
-             GROUP BY proc_map.func_name",
+             INNER JOIN proc_map
+               ON pmu_counters.process_id = proc_map.pid AND pmu_counters.ip = proc_map.ip
+             GROUP BY proc_map.outer_func_name",
             total("pmu_cycles")
         ),
     )

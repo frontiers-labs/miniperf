@@ -248,7 +248,13 @@ fn load_profile(connection: &Connection) -> Result<ProfileData> {
         let raw_stack = parse_call_stack(&row[3], "pmu_counters.call_stack")?;
         let cpu = optional_cpu(&row[4]);
         let confidence = positive_f64(&row[5]).unwrap_or(1.0);
-        let stack = intern_stack(raw_stack, &resolved_frames, &mut frames, &mut frame_ids);
+        let stack = intern_stack(
+            process_id,
+            raw_stack,
+            &resolved_frames,
+            &mut frames,
+            &mut frame_ids,
+        );
 
         let counters = dynamic_columns
             .iter()
@@ -291,7 +297,7 @@ fn load_cpu_observations(
     connection: &Connection,
     samples: &[ProfileSample],
     counter_metrics: &[CounterMetric],
-    resolved_frames: &HashMap<u64, ResolvedFrame>,
+    resolved_frames: &HashMap<(Option<u32>, u64), ResolvedFrame>,
     frames: &mut Vec<ProfileFrame>,
     frame_ids: &mut HashMap<FrameKey, usize>,
 ) -> Result<Vec<CpuObservation>> {
@@ -348,7 +354,7 @@ fn load_cpu_observations(
             source = CpuObservationSource::LegacyUnknown;
         }
         let raw_stack = parse_call_stack(&row[7], "cpu_observations.call_stack")?;
-        let stack = intern_stack(raw_stack, resolved_frames, frames, frame_ids);
+        let stack = intern_stack(process_id, raw_stack, resolved_frames, frames, frame_ids);
         observations.push(CpuObservation {
             timestamp_ns,
             process_id,
@@ -398,8 +404,9 @@ fn legacy_cpu_observations(
 }
 
 fn intern_stack(
+    process_id: u32,
     raw_stack: Vec<u64>,
-    resolved_frames: &HashMap<u64, ResolvedFrame>,
+    resolved_frames: &HashMap<(Option<u32>, u64), ResolvedFrame>,
     frames: &mut Vec<ProfileFrame>,
     frame_ids: &mut HashMap<FrameKey, usize>,
 ) -> Vec<usize> {
@@ -408,7 +415,8 @@ fn intern_stack(
         .rev()
         .map(|ip| {
             let resolved = resolved_frames
-                .get(&ip)
+                .get(&(Some(process_id), ip))
+                .or_else(|| resolved_frames.get(&(None, ip)))
                 .cloned()
                 .unwrap_or_else(|| unresolved_frame(ip));
             intern_frame(resolved, frames, frame_ids)
@@ -416,7 +424,7 @@ fn intern_stack(
         .collect()
 }
 
-fn load_proc_map(connection: &Connection) -> Result<HashMap<u64, ResolvedFrame>> {
+fn load_proc_map(connection: &Connection) -> Result<HashMap<(Option<u32>, u64), ResolvedFrame>> {
     let columns = table_columns(connection, "proc_map");
     if columns.is_empty() {
         bail!("timestamped profiles are unavailable: table `proc_map` does not exist");
@@ -428,6 +436,7 @@ fn load_proc_map(connection: &Connection) -> Result<HashMap<u64, ResolvedFrame>>
     let file_column = find_column(&columns, "file_name");
     let line_column = find_column(&columns, "line");
     let symbol_column = find_column(&columns, "symbol_name");
+    let pid_column = find_column(&columns, "pid");
 
     let selected_columns = [
         quoted(ip_column),
@@ -444,6 +453,9 @@ fn load_proc_map(connection: &Connection) -> Result<HashMap<u64, ResolvedFrame>>
         symbol_column
             .map(quoted)
             .unwrap_or_else(|| "NULL AS symbol_name".to_string()),
+        pid_column
+            .map(quoted)
+            .unwrap_or_else(|| "NULL AS pid".to_string()),
     ];
     let query = format!("SELECT {} FROM proc_map;", selected_columns.join(", "));
     let mut statement = connection
@@ -458,8 +470,9 @@ fn load_proc_map(connection: &Connection) -> Result<HashMap<u64, ResolvedFrame>>
         .next()
         .context("failed to read a profile symbol from `proc_map`")?
     {
-        let row = row_values(row, 6).context("failed to read a profile symbol from `proc_map`")?;
+        let row = row_values(row, 7).context("failed to read a profile symbol from `proc_map`")?;
         let ip = instruction_pointer(&row[0]).context("invalid `proc_map.ip`")?;
+        let pid = optional_positive_u32(&row[6]);
         let name = optional_text(&row[1], "proc_map.func_name")?
             .filter(|name| name != "[unknown]")
             .unwrap_or_else(|| unknown_name(ip));
@@ -472,11 +485,19 @@ fn load_proc_map(connection: &Connection) -> Result<HashMap<u64, ResolvedFrame>>
         };
 
         resolved
-            .entry(ip)
+            .entry((pid, ip))
             .and_modify(|current: &mut ResolvedFrame| {
                 fill_missing_source(current, &candidate);
             })
-            .or_insert(candidate);
+            .or_insert_with(|| candidate.clone());
+        if pid.is_some() {
+            resolved
+                .entry((None, ip))
+                .and_modify(|current: &mut ResolvedFrame| {
+                    fill_missing_source(current, &candidate);
+                })
+                .or_insert(candidate);
+        }
     }
 
     Ok(resolved)

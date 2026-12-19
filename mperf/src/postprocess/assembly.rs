@@ -19,13 +19,29 @@ pub(crate) fn process(tables: &Tables, pb: &mut kdam::Bar) -> Result<()> {
     } else {
         Vec::new()
     };
-    let mut module_bias = HashMap::<String, i64>::new();
+    let mut module_bias = HashMap::<(u32, String), i64>::new();
+    let mut fallback_bias = HashMap::<String, i64>::new();
+    let mut pid_mappings = HashMap::<(u32, String), Vec<(u64, u64, i64)>>::new();
     for entry in modules {
         let object_address =
             symbolize::mapping_object_address(Path::new(&entry.filename), entry.offset as u64)
                 .unwrap_or(entry.offset as u64);
         let load_bias = entry.address as i64 - object_address as i64;
+        let start = entry.address as u64;
+        let end = start.saturating_add(entry.size as u64);
+        pid_mappings
+            .entry((entry.pid, entry.filename.clone()))
+            .or_default()
+            .push((start, end, load_bias));
         module_bias
+            .entry((entry.pid, entry.filename.clone()))
+            .and_modify(|bias| {
+                if load_bias < *bias {
+                    *bias = load_bias;
+                }
+            })
+            .or_insert(load_bias);
+        fallback_bias
             .entry(entry.filename)
             .and_modify(|bias| {
                 if load_bias < *bias {
@@ -36,7 +52,7 @@ pub(crate) fn process(tables: &Tables, pb: &mut kdam::Bar) -> Result<()> {
     }
 
     let mut lines = AssemblyLines::default();
-    let mut metadata = Vec::<(String, i64)>::new();
+    let mut metadata = Vec::<(u32, String, i64)>::new();
     let disassembler = match default_disassembler() {
         Ok(disassembler) => Some(disassembler),
         Err(err) => {
@@ -47,19 +63,23 @@ pub(crate) fn process(tables: &Tables, pb: &mut kdam::Bar) -> Result<()> {
 
     if let Some(disassembler) = disassembler {
         let mut statement = tables.connection().prepare(
-            "SELECT module_path, address FROM assembly_samples ORDER BY module_path, address",
+            "SELECT pid, module_path, address FROM assembly_samples ORDER BY module_path, pid, address",
         )?;
         let sampled = statement
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                Ok((
+                    row.get::<_, i64>(0)? as u32,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                ))
             })?
             .collect::<store::duckdb::Result<Vec<_>>>()?;
-        let mut sampled_addresses = HashMap::<String, Vec<u64>>::new();
-        for (module_path, address) in sampled {
+        let mut sampled_addresses = HashMap::<String, Vec<(u32, u64)>>::new();
+        for (pid, module_path, address) in sampled {
             sampled_addresses
                 .entry(module_path)
                 .or_default()
-                .push(address);
+                .push((pid, address));
         }
         let mut modules = sampled_addresses.into_iter().collect::<Vec<_>>();
         modules.sort_unstable_by(|left, right| left.0.cmp(&right.0));
@@ -68,21 +88,50 @@ pub(crate) fn process(tables: &Tables, pb: &mut kdam::Bar) -> Result<()> {
             pb.reset(Some(modules.len()));
             pb.write("Extracting assembly")?;
         }
-        for (idx, (module_path, addresses)) in modules.iter().enumerate() {
+        for (idx, (module_path, pid_addresses)) in modules.iter().enumerate() {
             pb.update_to(idx + 1)?;
             let module_file = Path::new(module_path);
             if !module_file.exists() {
                 continue;
             }
 
-            let load_bias = module_bias.get(module_path).copied().unwrap_or(0);
-            metadata.push((module_path.clone(), load_bias));
+            let mut seen_pids = HashSet::<u32>::new();
+            let mut distinct_biases = Vec::<i64>::new();
+            let mut canonical_rel_addresses = Vec::<u64>::new();
+            for &(pid, runtime_address) in pid_addresses {
+                let load_bias = pid_mappings
+                    .get(&(pid, module_path.clone()))
+                    .and_then(|ranges| {
+                        ranges
+                            .iter()
+                            .find(|(start, end, _)| {
+                                runtime_address >= *start && runtime_address < *end
+                            })
+                            .map(|(_, _, bias)| *bias)
+                    })
+                    .or_else(|| module_bias.get(&(pid, module_path.clone())).copied())
+                    .or_else(|| fallback_bias.get(module_path).copied())
+                    .unwrap_or(0);
+                if seen_pids.insert(pid) {
+                    metadata.push((pid, module_path.clone(), load_bias));
+                }
+                if !distinct_biases.contains(&load_bias) {
+                    distinct_biases.push(load_bias);
+                }
+                if let Some(rel) = remove_load_bias(runtime_address, load_bias) {
+                    canonical_rel_addresses.push(rel);
+                }
+            }
+            if distinct_biases.is_empty() {
+                distinct_biases.push(fallback_bias.get(module_path).copied().unwrap_or(0));
+            }
+            let primary_bias = distinct_biases[0];
 
             let (targets, address_base) =
-                sampled_disassembly_targets(module_file, load_bias, addresses)?;
+                sampled_disassembly_targets(module_file, primary_bias, &canonical_rel_addresses)?;
             let request = DisassembleRequest {
                 module_path: module_file.to_path_buf(),
-                load_bias,
+                load_bias: primary_bias,
                 targets,
             };
             let disassembled = match disassembler.disassemble(&request) {
@@ -95,16 +144,18 @@ pub(crate) fn process(tables: &Tables, pb: &mut kdam::Bar) -> Result<()> {
 
             for line in disassembled {
                 let rel_address = line.rel_address.saturating_sub(address_base);
-                let Some(runtime_address) = apply_load_bias(rel_address, load_bias) else {
-                    continue;
-                };
-                lines.push(
-                    module_path,
-                    line.symbol,
-                    rel_address,
-                    runtime_address,
-                    line.instruction,
-                );
+                for &load_bias in &distinct_biases {
+                    let Some(runtime_address) = apply_load_bias(rel_address, load_bias) else {
+                        continue;
+                    };
+                    lines.push(
+                        module_path,
+                        line.symbol.clone(),
+                        rel_address,
+                        runtime_address,
+                        line.instruction.clone(),
+                    );
+                }
             }
         }
     }
@@ -112,13 +163,17 @@ pub(crate) fn process(tables: &Tables, pb: &mut kdam::Bar) -> Result<()> {
     tables.write("assembly_lines", lines.finish()?)?;
 
     let mut columns = Columns::default();
+    columns.i64(
+        "pid",
+        metadata.iter().map(|(pid, _, _)| *pid as i64).collect(),
+    );
     columns.text(
         "module_path",
-        metadata.iter().map(|(path, _)| path.clone()).collect(),
+        metadata.iter().map(|(_, path, _)| path.clone()).collect(),
     );
     columns.i64(
         "load_bias",
-        metadata.iter().map(|(_, bias)| *bias).collect(),
+        metadata.iter().map(|(_, _, bias)| *bias).collect(),
     );
     tables.write("assembly_module_metadata", columns.finish()?)?;
 
@@ -150,6 +205,7 @@ fn write_assembly_samples(tables: &Tables) -> Result<()> {
         "assembly_samples",
         &format!(
             "SELECT
+                p.process_id AS pid,
                 m.module_path AS module_path,
                 COALESCE(m.func_name, '[unknown]') AS func_name,
                 p.ip AS address,
@@ -161,9 +217,9 @@ fn write_assembly_samples(tables: &Tables) -> Result<()> {
                 CAST(SUM({}) AS BIGINT) AS llc_misses,
                 CAST(SUM({}) AS BIGINT) AS llc_references
              FROM pmu_counters p
-             INNER JOIN proc_map m ON m.ip = p.ip
+             INNER JOIN proc_map m ON m.pid = p.process_id AND m.ip = p.ip
              WHERE m.module_path IS NOT NULL AND m.module_path <> ''
-             GROUP BY m.module_path, COALESCE(m.func_name, '[unknown]'), p.ip",
+             GROUP BY p.process_id, m.module_path, COALESCE(m.func_name, '[unknown]'), p.ip",
             metric("pmu_cycles"),
             metric("pmu_instructions"),
             metric("pmu_branch_misses"),
@@ -232,7 +288,7 @@ struct ObjectTextSymbol {
 fn sampled_disassembly_targets(
     module_path: &Path,
     load_bias: i64,
-    runtime_addresses: &[u64],
+    relative_addresses: &[u64],
 ) -> Result<(Vec<DisassembleTarget>, u64)> {
     let bytes = std::fs::read(module_path)?;
     let object = object::File::parse(bytes.as_slice())?;
@@ -279,10 +335,7 @@ fn sampled_disassembly_targets(
 
     let mut selected = HashMap::<(u64, String), ObjectTextSymbol>::new();
     let mut fallback = Vec::<(u64, u64)>::new();
-    for runtime_address in runtime_addresses.iter().copied() {
-        let Some(relative) = remove_load_bias(runtime_address, load_bias) else {
-            continue;
-        };
+    for relative in relative_addresses.iter().copied() {
         let insertion = text_symbols.partition_point(|symbol| symbol.start <= relative);
         let symbol = text_symbols[..insertion]
             .iter()

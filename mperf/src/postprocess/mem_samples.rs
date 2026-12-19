@@ -176,6 +176,7 @@ pub(crate) fn process(tables: &Tables, res_dir: &Path) -> Result<()> {
     }
 
     write_mem_samples(tables, &samples, stack_ids, call_stacks)?;
+    write_mem_samples_summary(tables)?;
     write_alloc_site_memory(tables, res_dir, &samples, &resolver, &mut resolved_ips)?;
     write_cacheline_contention(tables)?;
 
@@ -207,9 +208,15 @@ fn write_mem_samples(
         "cache_line",
         samples.iter().map(|s| s.data_addr >> 6).collect(),
     );
-    columns.i64(
+    // Emit NULL when hardware did not measure access latency (e.g., AMD IBS L1
+    // hits or stores without load-latency tracking) so `0` never distorts means
+    // or percentiles.
+    columns.i64_opt(
         "latency_cycles",
-        samples.iter().map(|s| s.latency as i64).collect(),
+        samples
+            .iter()
+            .map(|s| (s.latency > 0).then_some(s.latency as i64))
+            .collect(),
     );
     columns.text(
         "op",
@@ -306,7 +313,9 @@ fn write_alloc_site_memory(
             .levels
             .entry(sample.source.level.as_str())
             .or_default() += 1;
-        entry.latencies.push(sample.latency);
+        if sample.latency > 0 {
+            entry.latencies.push(sample.latency);
+        }
     }
 
     let mut rows: Vec<((u32, u64), SiteStats)> = stats.into_iter().collect();
@@ -363,12 +372,36 @@ fn write_alloc_site_memory(
         rows.iter().map(|(_, e)| mean(&e.latencies)).collect(),
     );
     columns.i64_opt(
+        "p50_latency_cycles",
+        rows.iter()
+            .map(|(_, e)| percentile(&e.latencies, 0.50).map(|value| value as i64))
+            .collect(),
+    );
+    columns.i64_opt(
         "p95_latency_cycles",
         rows.iter()
             .map(|(_, e)| percentile(&e.latencies, 0.95).map(|value| value as i64))
             .collect(),
     );
     tables.write("alloc_site_memory", columns.finish()?)
+}
+
+/// Aggregated memory-access latency summary by `(op, level, hit_miss)`, using
+/// only non-NULL measured latencies for average and percentile columns.
+fn write_mem_samples_summary(tables: &Tables) -> Result<()> {
+    tables.write_query(
+        "mem_samples_summary",
+        "SELECT op, level, hit_miss,
+                COUNT(*)::BIGINT AS sample_count,
+                COUNT(latency_cycles)::BIGINT AS measured_latency_count,
+                AVG(latency_cycles) AS avg_latency_cycles,
+                CAST(QUANTILE_DISC(latency_cycles, 0.50) AS BIGINT) AS p50_latency_cycles,
+                CAST(QUANTILE_DISC(latency_cycles, 0.95) AS BIGINT) AS p95_latency_cycles,
+                MAX(latency_cycles)::BIGINT AS max_latency_cycles
+         FROM mem_samples
+         GROUP BY op, level, hit_miss
+         ORDER BY sample_count DESC, op, level, hit_miss",
+    )
 }
 
 fn mean(values: &[u64]) -> Option<f64> {
@@ -396,6 +429,8 @@ fn write_cacheline_contention(tables: &Tables) -> Result<()> {
                 COUNT(DISTINCT cpu)::BIGINT AS distinct_cpus,
                 SUM(CASE WHEN snoop = 'hitm' THEN 1 ELSE 0 END)::BIGINT AS hitm_count,
                 AVG(latency_cycles) AS avg_latency_cycles,
+                CAST(QUANTILE_DISC(latency_cycles, 0.50) AS BIGINT) AS p50_latency_cycles,
+                CAST(QUANTILE_DISC(latency_cycles, 0.95) AS BIGINT) AS p95_latency_cycles,
                 MAX(latency_cycles)::BIGINT AS max_latency_cycles
          FROM mem_samples
          GROUP BY cache_line

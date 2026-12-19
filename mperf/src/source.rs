@@ -90,6 +90,24 @@ impl ResolvedPass {
         Ok(())
     }
 
+    pub fn enable(&mut self) -> Result<()> {
+        for source in std::iter::once(&mut self.pmu as &mut dyn Source)
+            .chain(self.optional.iter_mut().map(Box::as_mut))
+        {
+            source.enable()?;
+        }
+        Ok(())
+    }
+
+    pub fn disable(&mut self) -> Result<()> {
+        for source in std::iter::once(&mut self.pmu as &mut dyn Source)
+            .chain(self.optional.iter_mut().map(Box::as_mut))
+        {
+            source.disable()?;
+        }
+        Ok(())
+    }
+
     pub fn stop(&mut self, context: &SessionContext) -> Vec<SnapshotCollectorStatus> {
         let mut statuses = std::mem::take(&mut self.statuses);
         for source in std::iter::once(&mut self.pmu as &mut dyn Source)
@@ -98,6 +116,11 @@ impl ResolvedPass {
             statuses.extend(source.stop(context).into_iter().map(collector_status));
         }
         statuses
+    }
+
+    /// The sampling frequency actually in use, when frequency sampling was configured.
+    pub fn effective_sample_rate(&self) -> Option<u64> {
+        self.pmu.effective_sample_rate()
     }
 
     /// The sampling rate the host ceiling forced the pass down to, and the one
@@ -171,7 +194,12 @@ pub fn resolve_fidelity(scenario: Scenario) -> mperf_data::CaptureFidelity {
 }
 
 /// The PMU sampling source a scenario records with.
-pub fn pmu_sampling_source(scenario: Scenario, stack_size: Option<u32>) -> PmuSamplingSource {
+pub fn pmu_sampling_source(
+    scenario: Scenario,
+    stack_size: Option<u32>,
+    cadence: Option<libprof::SampleCadence>,
+    start_disabled: bool,
+) -> PmuSamplingSource {
     let source = PmuSamplingSource::new(scenario_counters(scenario));
     let source = match scenario {
         Scenario::Snapshot => source
@@ -195,11 +223,17 @@ pub fn pmu_sampling_source(scenario: Scenario, stack_size: Option<u32>) -> PmuSa
         ),
         _ => source,
     };
-    if let Some(bytes) = stack_size {
+    let source = if let Some(bytes) = stack_size {
         source.stack_dump_size(bytes)
     } else {
         source
-    }
+    };
+    let source = if let Some(cadence) = cadence {
+        source.sample_cadence(cadence)
+    } else {
+        source
+    };
+    source.start_disabled(start_disabled)
 }
 
 pub fn scenario_counters(scenario: Scenario) -> Vec<Counter> {

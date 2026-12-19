@@ -53,8 +53,8 @@ pub(crate) fn process(tables: &Tables, info: &ScenarioInfo) -> Result<TmaValidit
     let all_group_filters = distinct_group_filters(info);
     let min_group_samples_expr = min_group_count_expr(&all_group_filters);
 
-    let symbol = "COALESCE(proc_map.symbol_name, CASE WHEN proc_map.func_name = '[unknown]'
-                   THEN printf('0x%x', proc_map.ip) ELSE proc_map.func_name END)";
+    let symbol = "COALESCE(proc_map.symbol_name, CASE WHEN proc_map.outer_func_name = '[unknown]'
+                   THEN printf('0x%x', proc_map.ip) ELSE proc_map.outer_func_name END)";
 
     let metric_cols = if columns.is_empty() {
         String::new()
@@ -102,7 +102,9 @@ pub(crate) fn process(tables: &Tables, info: &ScenarioInfo) -> Result<TmaValidit
         &format!(
             "WITH per_func AS (
                  SELECT
-                     FIRST(proc_map.func_name ORDER BY pmu_counters.timestamp) AS func_name,
+                     FIRST(proc_map.outer_func_name ORDER BY pmu_counters.timestamp) AS func_name,
+                     FIRST(proc_map.outer_func_name ORDER BY pmu_counters.timestamp) AS outer_func_name,
+                     MODE(proc_map.leaf_func_name) AS leaf_func_name,
                      COUNT(pmu_counters.pmu_cycles) AS num_samples,
                      CAST({min_group_samples_expr} AS BIGINT) AS min_group_samples,
                      '{attribution_quality}' AS attribution_quality,
@@ -116,7 +118,8 @@ pub(crate) fn process(tables: &Tables, info: &ScenarioInfo) -> Result<TmaValidit
                      {symbol} AS symbol_name,
                      proc_map.module_path
                  FROM pmu_counters
-                 INNER JOIN proc_map ON pmu_counters.ip = proc_map.ip
+                 INNER JOIN proc_map
+                   ON pmu_counters.process_id = proc_map.pid AND pmu_counters.ip = proc_map.ip
                  GROUP BY {symbol}, proc_map.module_path
              )
              SELECT per_func.*,

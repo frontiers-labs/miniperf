@@ -71,7 +71,7 @@ unsafe impl Send for PerfSpeSamplingDriver {}
 unsafe impl Sync for PerfSpeSamplingDriver {}
 
 impl PerfSpeSamplingDriver {
-    pub fn new(pid: i32) -> Result<PerfSpeSamplingDriver, Error> {
+    pub fn new(pid: i32, start_disabled: bool) -> Result<PerfSpeSamplingDriver, Error> {
         let counter = Counter::Custom("arm_spe".to_owned());
         let pmu = spe_pmu_path().ok_or_else(|| {
             Error::InvalidConfiguration("no arm_spe_* PMU exposed in sysfs".to_owned())
@@ -88,7 +88,7 @@ impl PerfSpeSamplingDriver {
         attr.size = std::mem::size_of::<perf_event_attr>() as u32;
         attr.type_ = type_id;
         attr.sample_period = DEFAULT_SAMPLE_PERIOD.max(min_interval);
-        attr.set_disabled(0);
+        attr.set_disabled(start_disabled.into());
         attr.set_exclude_kernel(1);
         attr.set_exclude_hv(1);
         attr.aux_watermark = 4096;
@@ -255,6 +255,30 @@ impl SamplingDriver for PerfSpeSamplingDriver {
             thread::sleep(Duration::from_micros(500));
         }));
 
+        Ok(())
+    }
+
+    fn enable(&mut self) -> Result<(), Error> {
+        for channel in &self.channels {
+            if unsafe { sys::ioctls::ENABLE(channel.fd, 0) } < 0 {
+                return Err(Error::perf_ioctl(
+                    "ENABLE",
+                    &Counter::Custom("arm_spe".to_owned()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn disable(&mut self) -> Result<(), Error> {
+        for channel in &self.channels {
+            if unsafe { sys::ioctls::DISABLE(channel.fd, 0) } < 0 {
+                return Err(Error::perf_ioctl(
+                    "DISABLE",
+                    &Counter::Custom("arm_spe".to_owned()),
+                ));
+            }
+        }
         Ok(())
     }
 
