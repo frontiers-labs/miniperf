@@ -110,11 +110,26 @@ EOF
 cc -O2 -g -fno-omit-frame-pointer -o "${gate_bin}" "${gate_src}" \
     || fail "failed to compile gate_workload.c"
 
+# Keep recorder-only scratch outputs out of ${CHECK_WORK} so the downstream
+# GUI tour does not re-tour redundant snapshot recordings; leave one
+# multi-process recording in ${CHECK_WORK} for GUI coverage.
+p1_scratch="$(mktemp -d "${TMPDIR:-/tmp}/mperf-p1.XXXXXX")"
+tree_pid=""
+cleanup_p1() {
+    if [[ -n "${tree_pid}" ]]; then
+        pkill -KILL -P "${tree_pid}" 2>/dev/null || true
+        kill -9 "${tree_pid}" 2>/dev/null || true
+        wait "${tree_pid}" 2>/dev/null || true
+    fi
+    rm -rf "${p1_scratch}"
+}
+trap cleanup_p1 EXIT
+
 # 2a. FIFO-gated mperf record -s snapshot with -F 2000: setup_burn must be gated out.
-ctl_fifo="${CHECK_WORK}/ctl.fifo"
-ack_fifo="${CHECK_WORK}/ack.fifo"
+ctl_fifo="${p1_scratch}/ctl.fifo"
+ack_fifo="${p1_scratch}/ack.fifo"
 mkfifo "${ctl_fifo}" "${ack_fifo}"
-gated_dir="${CHECK_WORK}/rec-gated"
+gated_dir="${p1_scratch}/rec-gated"
 "${mperf}" record -s snapshot -F 2000 --delay -1 --control "fifo:${ctl_fifo},${ack_fifo}" \
     -o "${gated_dir}" -- "${gate_bin}" "${ctl_fifo}" "${ack_fifo}" \
     >"${gated_dir}.out" 2>"${gated_dir}.err" \
@@ -131,7 +146,7 @@ assert_sql "${gated_dir}" "
 note "FIFO gating excluded setup_burn and exposed outer_func_name + leaf_func_name"
 
 # 2b. FIFO-gated mperf stat.
-stat_err="${CHECK_WORK}/stat-gated.err"
+stat_err="${p1_scratch}/stat-gated.err"
 "${mperf}" stat --delay -1 --control "fifo:${ctl_fifo},${ack_fifo}" \
     -- "${gate_bin}" "${ctl_fifo}" "${ack_fifo}" >/dev/null 2>"${stat_err}" \
     || { cat "${stat_err}" >&2; fail "FIFO-gated stat failed"; }
@@ -140,7 +155,7 @@ grep -q "cycles:u" "${stat_err}" \
 note "FIFO-gated stat collected counters for the gated region"
 
 # 3. Fixed period sampling (-c).
-period_dir="${CHECK_WORK}/rec-period"
+period_dir="${p1_scratch}/rec-period"
 "${mperf}" record -s snapshot -c 500000 -o "${period_dir}" -- "${gate_bin}" \
     >"${period_dir}.out" 2>"${period_dir}.err" \
     || { cat "${period_dir}.err" >&2; fail "record -c 500000 failed"; }
@@ -152,21 +167,17 @@ note "record -c <period> captured samples"
 # Verifies zero dropped child PIDs, per-(pid, ip) proc_map, and per-PID ASLR assembly.
 /bin/sh -c "\"${gate_bin}\" --spin & \"${gate_bin}\" --spin & wait" &
 tree_pid=$!
-cleanup_tree() {
-    pkill -KILL -P "${tree_pid}" 2>/dev/null || true
-    kill -9 "${tree_pid}" 2>/dev/null || true
-    wait "${tree_pid}" 2>/dev/null || true
-}
-trap cleanup_tree EXIT
 # Wait briefly for both child processes to exec `gate_bin`.
 sleep 0.25
 
-mp_attach_dir="${CHECK_WORK}/rec-multiprocess-attach"
+mp_attach_dir="${p1_scratch}/rec-multiprocess-attach"
 "${mperf}" record -s snapshot -p "${tree_pid}" --duration 600ms -F 1000 \
     -o "${mp_attach_dir}" >"${mp_attach_dir}.out" 2>"${mp_attach_dir}.err" \
     || { cat "${mp_attach_dir}.err" >&2; fail "multi-process attach record failed"; }
-cleanup_tree
-trap - EXIT
+pkill -KILL -P "${tree_pid}" 2>/dev/null || true
+kill -9 "${tree_pid}" 2>/dev/null || true
+wait "${tree_pid}" 2>/dev/null || true
+tree_pid=""
 
 assert_sql "${mp_attach_dir}" "
   SELECT MAX(dropped_unmapped_pid_samples) = 0 AS no_dropped_child_pids,
