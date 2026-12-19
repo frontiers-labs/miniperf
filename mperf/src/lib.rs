@@ -57,6 +57,12 @@ enum Commands {
         /// Stop collecting stats after this duration (for example `1s` or `500ms`).
         #[arg(long, value_parser = parse_duration)]
         duration: Option<std::time::Duration>,
+        /// Delay before enabling counters in milliseconds (`-1` starts disabled until `--control` enables).
+        #[arg(short = 'D', long, allow_hyphen_values = true, value_parser = parse_delay_ms)]
+        delay: Option<i64>,
+        /// External control channel (`fifo:<ctl>[,<ack>]`) accepting `enable`, `disable`, `stop`, `ping`.
+        #[arg(long, value_name = "SPEC", value_parser = libprof::ControlSpec::parse)]
+        control: Option<libprof::ControlSpec>,
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -88,6 +94,18 @@ enum Commands {
         /// Stop a recording after this duration (for example `10s` or `2m`).
         #[arg(long, value_parser = parse_duration)]
         duration: Option<std::time::Duration>,
+        /// Target sampling frequency in Hz (capped safely by `perf_event_max_sample_rate`).
+        #[arg(short = 'F', long = "freq", conflicts_with = "count", value_parser = parse_positive_u64)]
+        freq: Option<u64>,
+        /// Fixed event period between overflow samples (alternative to `-F`).
+        #[arg(short = 'c', long = "count", conflicts_with = "freq", value_parser = parse_positive_u64)]
+        count: Option<u64>,
+        /// Delay before enabling sampling in milliseconds (`-1` starts disabled until `--control` enables).
+        #[arg(short = 'D', long, allow_hyphen_values = true, value_parser = parse_delay_ms)]
+        delay: Option<i64>,
+        /// External control channel (`fifo:<ctl>[,<ack>]`) accepting `enable`, `disable`, `stop`, `ping`.
+        #[arg(long, value_name = "SPEC", value_parser = libprof::ControlSpec::parse)]
+        control: Option<libprof::ControlSpec>,
         /// User stack dump size per sample for DWARF unwinding (for example `32k` or `16384`).
         #[arg(long, value_parser = parse_stack_size)]
         stack_size: Option<u32>,
@@ -181,6 +199,28 @@ fn parse_stack_size(value: &str) -> std::result::Result<u32, String> {
     Ok(bytes as u32)
 }
 
+fn parse_positive_u64(value: &str) -> std::result::Result<u64, String> {
+    let parsed = value
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid positive integer '{value}'"))?;
+    if parsed == 0 {
+        return Err("value must be greater than zero".to_string());
+    }
+    Ok(parsed)
+}
+
+fn parse_delay_ms(value: &str) -> std::result::Result<i64, String> {
+    let parsed = value
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| format!("invalid delay '{value}'"))?;
+    if parsed < -1 {
+        return Err("delay must be -1 (start disabled) or a non-negative millisecond value".into());
+    }
+    Ok(parsed)
+}
+
 /// Parse the command line and run the miniperf application.
 pub async fn run() -> Result<()> {
     let args = Cli::parse();
@@ -192,8 +232,23 @@ pub async fn run() -> Result<()> {
             topdown,
             level,
             duration,
+            delay,
+            control,
             command,
-        } => do_stat(pid, command, events, topdown.then_some(level), duration),
+        } => {
+            if delay == Some(-1) && control.is_none() {
+                anyhow::bail!("--delay -1 requires --control fifo:<ctl>[,<ack>]");
+            }
+            do_stat(
+                pid,
+                command,
+                events,
+                topdown.then_some(level),
+                duration,
+                delay,
+                control,
+            )
+        }
         Commands::Doctor { scenario } => do_doctor(scenario),
         Commands::List => {
             let events = libprof::list_supported_counters(libprof::DriverKind::Default);
@@ -213,10 +268,23 @@ pub async fn run() -> Result<()> {
             output_directory,
             pid,
             duration,
+            freq,
+            count,
+            delay,
+            control,
             stack_size,
             allocations,
             command,
         } => {
+            if delay == Some(-1) && control.is_none() {
+                anyhow::bail!("--delay -1 requires --control fifo:<ctl>[,<ack>]");
+            }
+            let cadence = match (freq, count) {
+                (Some(hz), None) => Some(libprof::SampleCadence::Frequency(hz)),
+                (None, Some(period)) => Some(libprof::SampleCadence::Period(period)),
+                (None, None) => None,
+                (Some(_), Some(_)) => unreachable!("clap enforces --freq/--count conflict"),
+            };
             let allocations = allocations.unwrap_or(if scenario == Scenario::Mem {
                 source::AllocationMode::Metadata
             } else {
@@ -250,6 +318,9 @@ pub async fn run() -> Result<()> {
                 record::RecordOptions {
                     roofline,
                     duration,
+                    cadence,
+                    delay_ms: delay,
+                    control,
                     stack_size,
                     allocations,
                 },

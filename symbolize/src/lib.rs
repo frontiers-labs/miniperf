@@ -21,7 +21,10 @@ use std::{
 };
 
 use addr2line::Loader;
-use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, SectionKind, SymbolKind};
+use gimli::{BaseAddresses, CieOrFde, EhFrame, RunTimeEndian, UnwindSection};
+use object::{
+    Object, ObjectSection, ObjectSegment, ObjectSymbol, SectionKind, SymbolFlags, SymbolKind,
+};
 
 /// A mapped object in one sampled process.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -202,14 +205,21 @@ impl BuildIdCache {
 
 struct Module {
     map: ProcessMap,
-    loader: Option<usize>,
+    object: usize,
     svma_start: Option<u64>,
+}
+
+struct ObjectSymbols {
+    loader: Option<Loader>,
+    symbols: SymbolTable,
+    plt_ranges: Vec<(u64, u64)>,
+    eh_ranges: Vec<(u64, u64)>,
 }
 
 /// Process-aware symbol resolver backed by native objects and perf JIT maps.
 pub struct Resolver {
     modules: HashMap<u32, Vec<Module>>,
-    loaders: Vec<(Loader, SymbolTable)>,
+    objects: Vec<ObjectSymbols>,
     perf_maps: HashMap<u32, PerfMap>,
 }
 
@@ -222,29 +232,21 @@ pub struct Resolver {
 struct SymbolTable(Vec<(u64, u64, String)>);
 
 impl SymbolTable {
-    fn from_object(object: &object::File) -> Self {
-        let mut symbols = object
-            .symbols()
-            .chain(object.dynamic_symbols())
-            .filter(|symbol| symbol.is_definition() && symbol.address() != 0)
-            .filter(|symbol| match symbol.kind() {
-                SymbolKind::Text => true,
-                // An untyped label counts only inside code, and not the
-                // `$x`/`$d` mapping symbols AArch64 and RISC-V sprinkle there.
-                SymbolKind::Unknown => {
-                    !symbol.name().is_ok_and(|name| name.starts_with('$'))
-                        && symbol
-                            .section_index()
-                            .and_then(|index| object.section_by_index(index).ok())
-                            .is_some_and(|section| section.kind() == SectionKind::Text)
-                }
-                _ => false,
-            })
-            .filter_map(|symbol| {
-                let name = symbol.name().ok().filter(|name| !name.is_empty())?;
-                Some((symbol.address(), symbol.size(), name.to_owned()))
-            })
-            .collect::<Vec<_>>();
+    fn from_objects<'a>(objects: impl IntoIterator<Item = &'a object::File<'a>>) -> Self {
+        let mut symbols = Vec::new();
+        for object in objects {
+            symbols.extend(
+                object
+                    .symbols()
+                    .chain(object.dynamic_symbols())
+                    .filter(|symbol| symbol.is_definition() && symbol.address() != 0)
+                    .filter(|symbol| is_code_symbol(object, symbol))
+                    .filter_map(|symbol| {
+                        let name = symbol.name().ok().filter(|name| !name.is_empty())?;
+                        Some((symbol.address(), symbol.size(), name.to_owned()))
+                    }),
+            );
+        }
         symbols.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         symbols.dedup_by(|a, b| a.0 == b.0);
         Self::from_sorted(symbols)
@@ -278,6 +280,136 @@ impl SymbolTable {
     }
 }
 
+fn is_code_symbol(object: &object::File<'_>, symbol: &object::Symbol<'_, '_>) -> bool {
+    const STT_GNU_IFUNC: u8 = 10;
+    if let SymbolFlags::Elf { st_info, .. } = symbol.flags() {
+        if (st_info & 0x0f) == STT_GNU_IFUNC {
+            return true;
+        }
+    }
+    match symbol.kind() {
+        SymbolKind::Text => true,
+        // An untyped label counts only inside code, and not the
+        // `$x`/`$d` mapping symbols AArch64 and RISC-V sprinkle there.
+        SymbolKind::Unknown => {
+            !symbol.name().is_ok_and(|name| name.starts_with('$'))
+                && symbol
+                    .section_index()
+                    .and_then(|index| object.section_by_index(index).ok())
+                    .is_some_and(|section| section.kind() == SectionKind::Text)
+        }
+        _ => false,
+    }
+}
+
+fn extract_plt_ranges(object: &object::File<'_>) -> Vec<(u64, u64)> {
+    let mut ranges = object
+        .sections()
+        .filter(|section| {
+            section.size() > 0
+                && section
+                    .name()
+                    .is_ok_and(|name| matches!(name, ".plt" | ".plt.sec" | ".plt.got" | "__stubs"))
+        })
+        .map(|section| {
+            (
+                section.address(),
+                section.address().saturating_add(section.size()),
+            )
+        })
+        .collect::<Vec<_>>();
+    ranges.sort_unstable_by_key(|(start, _)| *start);
+    ranges
+}
+
+fn extract_eh_frame_ranges(object: &object::File<'_>) -> Vec<(u64, u64)> {
+    let Some(section) = object.section_by_name(".eh_frame") else {
+        return Vec::new();
+    };
+    let Ok(data) = section.data() else {
+        return Vec::new();
+    };
+    let endian = if object.is_little_endian() {
+        RunTimeEndian::Little
+    } else {
+        RunTimeEndian::Big
+    };
+    let mut bases = BaseAddresses::default().set_eh_frame(section.address());
+    if let Some(text) = object.section_by_name(".text") {
+        bases = bases.set_text(text.address());
+    }
+    if let Some(got) = object
+        .section_by_name(".got.plt")
+        .or_else(|| object.section_by_name(".got"))
+    {
+        bases = bases.set_got(got.address());
+    }
+    let eh_frame = EhFrame::new(data, endian);
+    let mut entries = eh_frame.entries(&bases);
+    let mut ranges = Vec::new();
+    while let Ok(Some(entry)) = entries.next() {
+        if let CieOrFde::Fde(partial) = entry {
+            if let Ok(fde) =
+                partial.parse(|_, bases, offset| eh_frame.cie_from_offset(bases, offset))
+            {
+                let start = fde.initial_address();
+                let len = fde.len();
+                if len > 0 {
+                    ranges.push((start, start.saturating_add(len)));
+                }
+            }
+        }
+    }
+    ranges.sort_unstable_by_key(|(start, _)| *start);
+    ranges.dedup();
+    ranges
+}
+
+fn find_range(ranges: &[(u64, u64)], address: u64) -> Option<(u64, u64)> {
+    let index = ranges
+        .partition_point(|(start, _)| *start <= address)
+        .checked_sub(1)?;
+    let &(start, end) = &ranges[index];
+    (address < end).then_some((start, end))
+}
+
+impl ObjectSymbols {
+    fn load(object_path: &Path, debug_path: &Path) -> Self {
+        let debug_bytes = fs::read(debug_path).ok();
+        let live_bytes = (debug_path != object_path)
+            .then(|| fs::read(object_path).ok())
+            .flatten();
+        let debug_obj = debug_bytes
+            .as_deref()
+            .and_then(|bytes| object::File::parse(bytes).ok());
+        let live_obj = live_bytes
+            .as_deref()
+            .and_then(|bytes| object::File::parse(bytes).ok());
+
+        let symbols = SymbolTable::from_objects(debug_obj.iter().chain(live_obj.iter()));
+        let mut plt_ranges = Vec::new();
+        let mut eh_ranges = Vec::new();
+        for obj in live_obj.iter().chain(debug_obj.iter()) {
+            if plt_ranges.is_empty() {
+                plt_ranges = extract_plt_ranges(obj);
+            }
+            if eh_ranges.is_empty() {
+                eh_ranges = extract_eh_frame_ranges(obj);
+            }
+        }
+        // Decouple ELF `.symtab`/`.dynsym`/`.plt`/`.eh_frame` from
+        // `addr2line::Loader`: a broken `.dwo` or unsupported DWARF section
+        // must not discard already-parsed ELF symbols.
+        let loader = Loader::new(debug_path).ok();
+        Self {
+            loader,
+            symbols,
+            plt_ranges,
+            eh_ranges,
+        }
+    }
+}
+
 impl Resolver {
     /// Loads mapped objects, separate debug files, and `/tmp/perf-<pid>.map`
     /// files for the supplied process maps.
@@ -300,33 +432,27 @@ impl Resolver {
     /// Creates a resolver using an explicit build-id cache.
     pub fn with_cache(maps: impl IntoIterator<Item = ProcessMap>, cache: BuildIdCache) -> Self {
         let maps = maps.into_iter().collect::<Vec<_>>();
-        let mut loaders = Vec::new();
-        let mut loader_by_path = HashMap::<PathBuf, Option<usize>>::new();
+        let mut objects = Vec::new();
+        let mut object_by_path = HashMap::<PathBuf, usize>::new();
         let mut modules = HashMap::<u32, Vec<Module>>::new();
+        let mut seen_maps = HashSet::<(u32, PathBuf, u64, u64, u64)>::new();
         let mut pids = HashSet::new();
 
         for map in maps {
             pids.insert(map.pid);
-            let loader = *loader_by_path.entry(map.path.clone()).or_insert_with(|| {
+            if !seen_maps.insert((map.pid, map.path.clone(), map.start, map.end, map.offset)) {
+                continue;
+            }
+            let object = *object_by_path.entry(map.path.clone()).or_insert_with(|| {
                 let debug_path = find_debug_file(&map.path, &cache);
-                let symbols = fs::read(&debug_path)
-                    .ok()
-                    .and_then(|bytes| {
-                        object::File::parse(bytes.as_slice())
-                            .ok()
-                            .map(|object| SymbolTable::from_object(&object))
-                    })
-                    .unwrap_or(SymbolTable(Vec::new()));
-                Loader::new(debug_path).ok().map(|loader| {
-                    let index = loaders.len();
-                    loaders.push((loader, symbols));
-                    index
-                })
+                let index = objects.len();
+                objects.push(ObjectSymbols::load(&map.path, &debug_path));
+                index
             });
             let svma_start = mapping_object_address(&map.path, map.offset);
             modules.entry(map.pid).or_default().push(Module {
                 map,
-                loader,
+                object,
                 svma_start,
             });
         }
@@ -344,7 +470,7 @@ impl Resolver {
 
         Self {
             modules,
-            loaders,
+            objects,
             perf_maps,
         }
     }
@@ -378,31 +504,64 @@ impl Resolver {
         }) else {
             return Vec::new();
         };
-        let Some((loader, symbols)) = module.loader.and_then(|index| self.loaders.get(index))
-        else {
+        let Some(object) = self.objects.get(module.object) else {
             return Vec::new();
         };
         let relative = ip
             .saturating_sub(module.map.start)
             .saturating_add(module.svma_start.unwrap_or(module.map.offset));
-        for address in [relative, ip] {
-            let frames = resolve_loader(loader, address, &module.map.path);
-            if !frames.is_empty() {
-                return frames;
+        if let Some(loader) = &object.loader {
+            for address in [relative, ip] {
+                let mut frames = resolve_loader(loader, address, &module.map.path);
+                if !frames.is_empty() {
+                    // Backfill missing outer symbol name from ELF `.symtab`/`.dynsym`
+                    // if DWARF returned partial frames (e.g. broken `.dwo` or
+                    // line-table-only debug info).
+                    if let Some(outer) = frames.last_mut() {
+                        if outer.linkage_name.is_none() || outer.function == "[unknown]" {
+                            if let Some(elf_sym) = object
+                                .symbols
+                                .find(relative)
+                                .or_else(|| object.symbols.find(ip))
+                            {
+                                if outer.linkage_name.is_none() {
+                                    outer.linkage_name = Some(elf_sym.to_owned());
+                                }
+                                if outer.function == "[unknown]" {
+                                    outer.function = demangle_full(elf_sym);
+                                }
+                            }
+                        }
+                    }
+                    if frames.iter().any(|f| f.function != "[unknown]") {
+                        return frames;
+                    }
+                }
             }
         }
-        let linkage_name = symbols.find(relative).map(str::to_owned);
+        let linkage_name = object
+            .symbols
+            .find(relative)
+            .or_else(|| object.symbols.find(ip))
+            .map(str::to_owned);
+        let module_name = module
+            .map
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
         let function = match linkage_name.as_deref() {
             Some(symbol) => demangle_full(symbol),
-            None => {
-                let module_name = module
-                    .map
-                    .path
-                    .file_name()
-                    .map(|name| name.to_string_lossy())
-                    .unwrap_or_default();
-                format!("{module_name}+{relative:#x}")
+            None if find_range(&object.plt_ranges, relative).is_some() => {
+                format!("[{module_name}@plt]")
             }
+            None => match find_range(&object.eh_ranges, relative) {
+                // Group all PCs inside the same `.eh_frame` FDE under the
+                // function's start offset so stripped functions never shatter
+                // into one row per instruction PC.
+                Some((fde_start, _)) => format!("{module_name}+{fde_start:#x}"),
+                None => format!("[{module_name}:unsymbolized]"),
+            },
         };
         vec![Frame {
             function,
@@ -666,7 +825,9 @@ pub fn current_process_symbol(_ip: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::SymbolTable;
+    use std::path::{Path, PathBuf};
+
+    use super::{find_range, BuildIdCache, ObjectSymbols, ProcessMap, Resolver, SymbolTable};
 
     #[test]
     fn sized_symbols_do_not_claim_the_gap_after_them() {
@@ -681,5 +842,89 @@ mod tests {
         assert_eq!(table.find(0x5ff), Some("label"));
         assert_eq!(table.find(0x610), None);
         assert_eq!(table.find(0x10), None);
+    }
+
+    #[test]
+    fn find_range_groups_pcs_within_same_fde_interval() {
+        let ranges = vec![(0x1000, 0x1080), (0x2000, 0x2040)];
+        assert_eq!(find_range(&ranges, 0x1000), Some((0x1000, 0x1080)));
+        assert_eq!(find_range(&ranges, 0x1044), Some((0x1000, 0x1080)));
+        assert_eq!(find_range(&ranges, 0x107f), Some((0x1000, 0x1080)));
+        assert_eq!(find_range(&ranges, 0x1080), None);
+        assert_eq!(find_range(&ranges, 0x0fff), None);
+    }
+
+    #[test]
+    fn unsymbolized_object_without_loader_never_shatters_by_pc() {
+        let dir =
+            std::env::temp_dir().join(format!("miniperf-symbolize-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let fake_so = dir.join("stripped_fake.so");
+        std::fs::write(&fake_so, b"not an elf file").expect("write temp file");
+
+        let resolver = Resolver::with_cache(
+            vec![ProcessMap {
+                pid: 42,
+                path: fake_so.clone(),
+                start: 0x7f00_0000_0000,
+                end: 0x7f00_0001_0000,
+                offset: 0,
+            }],
+            BuildIdCache::new(dir.join("cache")),
+        );
+
+        let a = resolver.resolve(42, 0x7f00_0000_1234);
+        let b = resolver.resolve(42, 0x7f00_0000_1238);
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.len(), 1);
+        assert_eq!(a[0].function, "[stripped_fake.so:unsymbolized]");
+        assert_eq!(a[0].function, b[0].function);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stripped_system_libc_groups_eh_frame_and_plt_without_pc_shattering() {
+        let candidate = ["/usr/lib/libc.so.6", "/lib/x86_64-linux-gnu/libc.so.6"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file());
+        let Some(libc_path) = candidate else {
+            return;
+        };
+        let obj = ObjectSymbols::load(&libc_path, &libc_path);
+        assert!(
+            !obj.eh_ranges.is_empty(),
+            "expected .eh_frame FDEs in {}",
+            libc_path.display()
+        );
+        // Find an FDE with at least 16 bytes that is not covered by a named symbol.
+        let unexported_fde = obj
+            .eh_ranges
+            .iter()
+            .copied()
+            .find(|&(start, end)| end - start >= 16 && obj.symbols.find(start).is_none());
+        if let Some((start, _end)) = unexported_fde {
+            let base = 0x7f10_0000_0000_u64;
+            let map_offset = 0_u64;
+            let svma = super::mapping_object_address(&libc_path, map_offset).unwrap_or(0);
+            let resolver = Resolver::new(vec![ProcessMap {
+                pid: 99,
+                path: Path::new(&libc_path).to_path_buf(),
+                start: base,
+                end: base + 0x400_0000,
+                offset: map_offset,
+            }]);
+            let ip1 = base + (start - svma) + 4;
+            let ip2 = base + (start - svma) + 12;
+            let f1 = resolver.resolve(99, ip1);
+            let f2 = resolver.resolve(99, ip2);
+            assert_eq!(f1.len(), 1);
+            assert_eq!(f2.len(), 1);
+            assert_eq!(
+                f1[0].function, f2[0].function,
+                "two PCs in the same FDE must not shatter into different func_names"
+            );
+        }
     }
 }

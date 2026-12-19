@@ -22,7 +22,7 @@ fn main() {
         .spawn()
         .expect("spawn workload");
 
-    let mut driver = match libprof::mem_sampling_driver(child.id() as i32, 1000, 0, false) {
+    let mut driver = match libprof::mem_sampling_driver(child.id() as i32, 1000, 0, false, false) {
         Ok(driver) => driver,
         Err(error) => {
             let _ = child.kill();

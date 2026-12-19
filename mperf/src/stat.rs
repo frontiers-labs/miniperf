@@ -36,12 +36,21 @@ pub fn do_stat(
     event_names: Vec<String>,
     topdown_level: Option<u8>,
     duration: Option<Duration>,
+    delay_ms: Option<i64>,
+    control: Option<libprof::ControlSpec>,
 ) -> Result<()> {
     if pid.is_none() && command.is_empty() {
         anyhow::bail!(
             "stat requires a command, or --pid (optionally with --duration or a command)"
         );
     }
+
+    let start_disabled = delay_ms.is_some_and(|ms| ms != 0);
+    let mut control_channel = control
+        .as_ref()
+        .map(libprof::ControlChannel::open)
+        .transpose()
+        .context("failed to open --control channel")?;
 
     let process = if pid.is_none() || !command.is_empty() {
         Some(Process::new(&command, &[])?)
@@ -103,6 +112,7 @@ pub fn do_stat(
             .co_scheduled(&co_scheduled)
             .process(process.as_ref())
             .pid(pid.map(|pid| pid as i32))
+            .start_disabled(start_disabled)
             .build()
         {
             Ok(driver) => break driver,
@@ -128,31 +138,85 @@ pub fn do_stat(
     driver.reset()?;
     driver.start()?;
     let started = Instant::now();
-    if let Some(process) = &process {
-        if let Err(error) = process.cont() {
-            let _ = driver.stop();
-            return Err(anyhow!(error).context("failed to execute target command"));
+    let mut delay_pending = delay_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| Duration::from_millis(ms as u64));
+    if let Some(process) = &process
+        && let Err(error) = process.cont()
+    {
+        let _ = driver.stop();
+        return Err(anyhow!(error).context("failed to execute target command"));
+    }
+    loop {
+        if let Some(delay) = delay_pending
+            && started.elapsed() >= delay
+        {
+            driver.enable()?;
+            delay_pending = None;
         }
-        loop {
-            if process.try_wait()? {
-                break;
-            }
-            if interrupt.is_interrupted()
-                || duration.is_some_and(|limit| started.elapsed() >= limit)
-            {
+        let target_exited = if let Some(process) = &process {
+            process.try_wait()?
+        } else if let Some(pid) = pid {
+            !libprof::process_alive(pid)
+        } else {
+            true
+        };
+        if target_exited {
+            break;
+        }
+        if interrupt.is_interrupted() || duration.is_some_and(|limit| started.elapsed() >= limit) {
+            if let Some(process) = &process {
                 terminate_child(process);
-                break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            break;
         }
-    } else if let Some(pid) = pid {
-        while libprof::process_alive(pid) {
-            if interrupt.is_interrupted()
-                || duration.is_some_and(|limit| started.elapsed() >= limit)
-            {
+        if let Some(channel) = control_channel.as_mut() {
+            let mut wait = Duration::from_millis(20);
+            if let Some(delay) = delay_pending {
+                wait = wait.min(delay.saturating_sub(started.elapsed()));
+            }
+            let mut stopped = false;
+            while let Some(cmd) = channel.poll_command(wait)? {
+                wait = Duration::ZERO;
+                match cmd {
+                    libprof::ControlCommand::Enable => {
+                        delay_pending = None;
+                        driver.enable()?;
+                        channel.ack()?;
+                    }
+                    libprof::ControlCommand::Disable => {
+                        delay_pending = None;
+                        driver.disable()?;
+                        channel.ack()?;
+                    }
+                    libprof::ControlCommand::Stop => {
+                        let _ = driver.disable();
+                        let _ = channel.ack();
+                        if let Some(process) = &process {
+                            terminate_child(process);
+                        }
+                        stopped = true;
+                        break;
+                    }
+                    libprof::ControlCommand::Ping => {
+                        channel.ack()?;
+                    }
+                    libprof::ControlCommand::Unknown(other) => {
+                        eprintln!("Warning: ignoring unknown control command '{other}'");
+                    }
+                }
+            }
+            if stopped {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
+        } else {
+            let mut sleep_for = Duration::from_millis(if process.is_some() { 20 } else { 50 });
+            if let Some(delay) = delay_pending {
+                sleep_for = sleep_for.min(delay.saturating_sub(started.elapsed()));
+            }
+            if !sleep_for.is_zero() {
+                std::thread::sleep(sleep_for);
+            }
         }
     }
     driver.stop()?;

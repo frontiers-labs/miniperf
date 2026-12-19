@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use super::{Availability, SessionContext, Source, SourceDecl};
 use crate::{
-    capabilities, platform, resolve, CoScheduled, Counter, Feature, SamplingDriver,
+    capabilities, platform, resolve, CoScheduled, Counter, Feature, SampleCadence, SamplingDriver,
     SamplingDriverBuilder, SourceStatus,
 };
 
@@ -14,8 +14,9 @@ use crate::{
 pub struct PmuSamplingSource {
     counters: Vec<Counter>,
     co_scheduled: Vec<CoScheduled>,
-    sample_freq: Option<u64>,
+    cadence: Option<SampleCadence>,
     stack_dump_size: Option<u32>,
+    start_disabled: bool,
     drivers: Vec<Box<dyn SamplingDriver>>,
     recorded: Vec<Counter>,
     sample_rate: Option<(u64, u64)>,
@@ -28,8 +29,9 @@ impl PmuSamplingSource {
         PmuSamplingSource {
             counters,
             co_scheduled: Vec::new(),
-            sample_freq: None,
+            cadence: None,
             stack_dump_size: None,
+            start_disabled: false,
             drivers: Vec::new(),
             recorded: Vec::new(),
             sample_rate: None,
@@ -46,7 +48,25 @@ impl PmuSamplingSource {
 
     /// Overrides the interrupt frequency in hertz.
     pub fn sample_freq(mut self, hz: u64) -> Self {
-        self.sample_freq = Some(hz);
+        self.cadence = Some(SampleCadence::Frequency(hz));
+        self
+    }
+
+    /// Overrides the fixed event period between overflow samples.
+    pub fn sample_period(mut self, period: u64) -> Self {
+        self.cadence = Some(SampleCadence::Period(period));
+        self
+    }
+
+    /// Overrides the sampling cadence (frequency or fixed period).
+    pub fn sample_cadence(mut self, cadence: SampleCadence) -> Self {
+        self.cadence = Some(cadence);
+        self
+    }
+
+    /// Keeps sampling counters disabled until [`Source::enable`] is called.
+    pub fn start_disabled(mut self, disabled: bool) -> Self {
+        self.start_disabled = disabled;
         self
     }
 
@@ -59,6 +79,11 @@ impl PmuSamplingSource {
     /// Counters the drivers actually opened, after capability fallbacks.
     pub fn recorded_counters(&self) -> &[Counter] {
         &self.recorded
+    }
+
+    /// The sampling frequency actually in use, when frequency sampling was configured.
+    pub fn effective_sample_rate(&self) -> Option<u64> {
+        self.sample_rate.map(|(effective, _)| effective)
     }
 
     /// The sampling frequency in use and the one requested, when the host
@@ -102,9 +127,10 @@ impl Source for PmuSamplingSource {
         for target_pid in target_pids {
             let mut builder = SamplingDriverBuilder::new()
                 .counters(&self.counters)
-                .co_scheduled(&self.co_scheduled);
-            if let Some(freq) = self.sample_freq {
-                builder = builder.sample_freq(freq);
+                .co_scheduled(&self.co_scheduled)
+                .start_disabled(self.start_disabled);
+            if let Some(cadence) = self.cadence {
+                builder = builder.sample_cadence(cadence);
             }
             if let Some(size) = self.stack_dump_size {
                 builder = builder.stack_dump_size(size);
@@ -123,6 +149,20 @@ impl Source for PmuSamplingSource {
         }
         for driver in &mut self.drivers {
             driver.start(context.sink.clone())?;
+        }
+        Ok(())
+    }
+
+    fn enable(&mut self) -> Result<()> {
+        for driver in &mut self.drivers {
+            driver.enable()?;
+        }
+        Ok(())
+    }
+
+    fn disable(&mut self) -> Result<()> {
+        for driver in &mut self.drivers {
+            driver.disable()?;
         }
         Ok(())
     }
@@ -179,6 +219,15 @@ impl Source for PmuSamplingSource {
 pub struct PreciseMemorySource {
     driver: Option<Box<dyn SamplingDriver>>,
     satisfied: Option<crate::Satisfied>,
+    start_disabled: bool,
+}
+
+impl PreciseMemorySource {
+    /// Keeps memory sampling disabled until [`Source::enable`] is called.
+    pub fn start_disabled(mut self, disabled: bool) -> Self {
+        self.start_disabled = disabled;
+        self
+    }
 }
 
 impl Source for PreciseMemorySource {
@@ -220,10 +269,25 @@ impl Source for PreciseMemorySource {
             crate::DEFAULT_SAMPLE_FREQUENCY_HZ,
             32 * 1024,
             lbr,
+            self.start_disabled,
         )?;
         driver.start(context.sink.clone())?;
         self.driver = Some(driver);
         self.satisfied = Some(satisfied);
+        Ok(())
+    }
+
+    fn enable(&mut self) -> Result<()> {
+        if let Some(driver) = self.driver.as_mut() {
+            driver.enable()?;
+        }
+        Ok(())
+    }
+
+    fn disable(&mut self) -> Result<()> {
+        if let Some(driver) = self.driver.as_mut() {
+            driver.disable()?;
+        }
         Ok(())
     }
 

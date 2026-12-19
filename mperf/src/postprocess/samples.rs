@@ -145,7 +145,8 @@ struct CounterLead {
 #[derive(Clone)]
 pub(crate) struct ResolvedIp {
     functions: Vec<String>,
-    function: String,
+    outer_function: String,
+    leaf_function: String,
     symbol_name: Option<String>,
     file: String,
     line: u32,
@@ -319,8 +320,11 @@ impl CpuObservations {
 
 #[derive(Default)]
 struct ProcMap {
+    pid: Vec<i64>,
     ip: Vec<u64>,
     func_name: Vec<String>,
+    outer_func_name: Vec<String>,
+    leaf_func_name: Vec<String>,
     symbol_name: Vec<Option<String>>,
     file_name: Vec<String>,
     line: Vec<i64>,
@@ -328,9 +332,16 @@ struct ProcMap {
 }
 
 impl ProcMap {
-    fn push(&mut self, ip: u64, resolved: &ResolvedIp) {
+    fn push(&mut self, pid: u32, ip: u64, resolved: &ResolvedIp) {
+        self.pid.push(pid as i64);
         self.ip.push(ip);
-        self.func_name.push(resolved.function.clone());
+        // Default `func_name` is the owning non-inlined outer function so
+        // inlined helpers (`<Simd>::splat`, `Try::branch`, `core::mem::replace`)
+        // do not hide the owning function; `leaf_func_name` preserves the
+        // innermost DWARF inline frame for on-demand inline breakdowns.
+        self.func_name.push(resolved.outer_function.clone());
+        self.outer_func_name.push(resolved.outer_function.clone());
+        self.leaf_func_name.push(resolved.leaf_function.clone());
         self.symbol_name.push(resolved.symbol_name.clone());
         self.file_name.push(resolved.file.clone());
         self.line.push(resolved.line as i64);
@@ -339,8 +350,11 @@ impl ProcMap {
 
     fn finish(self) -> Result<RecordBatch> {
         let mut columns = Columns::default();
+        columns.i64("pid", self.pid);
         columns.u64("ip", self.ip);
         columns.text("func_name", self.func_name);
+        columns.text("outer_func_name", self.outer_func_name);
+        columns.text("leaf_func_name", self.leaf_func_name);
         columns.text_opt("symbol_name", self.symbol_name);
         columns.text("file_name", self.file_name);
         columns.i64("line", self.line);
@@ -456,7 +470,7 @@ pub(crate) async fn process(
     let mut samples_writer = SegmentWriter::new(res_dir, "samples", None, SampleRows::schema());
 
     let mut column_names = HashMap::<u64, String>::new();
-    let mut known_ips = HashSet::<u64>::new();
+    let mut known_ips = HashSet::<(u32, u64)>::new();
     let mut resolved_ips = HashMap::<(u32, u64), ResolvedIp>::new();
     let mut group = HashMap::<String, i64>::new();
     let mut lead: Option<CounterLead> = None;
@@ -564,20 +578,20 @@ pub(crate) async fn process(
                         resolve_folded_stack(&resolver, &mut resolved_ips, sample.pid, &frames);
 
                     for ip in &frames {
-                        if !known_ips.insert(*ip) {
+                        if !known_ips.insert((sample.pid, *ip)) {
                             continue;
                         }
                         let resolved = resolve_ip(&resolver, &mut resolved_ips, sample.pid, *ip);
-                        proc_map.push(*ip, resolved);
+                        proc_map.push(sample.pid, *ip, resolved);
                     }
 
                     let leaf_unknown = frames.first().is_none_or(|ip| {
-                        resolve_ip(&resolver, &mut resolved_ips, sample.pid, *ip).function
+                        resolve_ip(&resolver, &mut resolved_ips, sample.pid, *ip).outer_function
                             == "[unknown]"
                     });
                     let reached_root = frames.last().is_some_and(|ip| {
-                        let func =
-                            &resolve_ip(&resolver, &mut resolved_ips, sample.pid, *ip).function;
+                        let func = &resolve_ip(&resolver, &mut resolved_ips, sample.pid, *ip)
+                            .outer_function;
                         is_root_frame(func)
                     });
                     let stack_truncated = match resolved_stack.source {
@@ -743,25 +757,38 @@ pub(crate) fn resolve_ip<'a>(
         } else {
             frames.iter().map(|frame| frame.function.clone()).collect()
         };
-        let primary = frames.first();
-        let module_path = primary
+        let leaf = frames.first();
+        let outer = frames.last();
+        let module_path = outer
             .and_then(|frame| frame.module.as_ref())
+            .or_else(|| leaf.and_then(|frame| frame.module.as_ref()))
             .map(|path| path.to_string_lossy().into_owned())
             .or_else(|| {
                 resolver
                     .module_path(pid, ip)
                     .map(|path| path.to_string_lossy().into_owned())
             });
+        let outer_function = outer
+            .map(|frame| frame.function.clone())
+            .unwrap_or_else(|| "[unknown]".to_owned());
+        let leaf_function = leaf
+            .map(|frame| frame.function.clone())
+            .unwrap_or_else(|| "[unknown]".to_owned());
         ResolvedIp {
             functions,
-            symbol_name: primary.and_then(|frame| frame.linkage_name.clone()),
-            function: primary
-                .map(|frame| frame.function.clone())
-                .unwrap_or_else(|| "[unknown]".to_owned()),
-            file: primary
+            symbol_name: outer
+                .and_then(|frame| frame.linkage_name.clone())
+                .or_else(|| leaf.and_then(|frame| frame.linkage_name.clone())),
+            outer_function,
+            leaf_function,
+            file: leaf
                 .and_then(|frame| frame.file.clone())
+                .or_else(|| outer.and_then(|frame| frame.file.clone()))
                 .unwrap_or_else(|| "unknown".to_owned()),
-            line: primary.and_then(|frame| frame.line).unwrap_or_default(),
+            line: leaf
+                .and_then(|frame| frame.line)
+                .or_else(|| outer.and_then(|frame| frame.line))
+                .unwrap_or_default(),
             module_path,
         }
     })

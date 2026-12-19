@@ -289,6 +289,7 @@ fn write_findings(tables: &Tables, info: &RecordInfo) -> Result<()> {
             "transmit_drops",
         ],
     );
+    let network_bytes = metric_delta_sum(tables, &["receive_bytes", "transmit_bytes"]);
     let tcp_retransmits = max_metric(tables, "tcp_retransmits");
     let network_utilization = max_network_utilization(tables, duration_s)?;
     let disk_busy = max_device_rate(tables, "busy_time", duration_s * 1_000.0) * 100.0;
@@ -298,31 +299,175 @@ fn write_findings(tables: &Tables, info: &RecordInfo) -> Result<()> {
         "best_effort"
     };
 
-    let mut findings = Vec::<(i64, &str, &str, String, String, String, &str, &str)>::new();
-    if cpu_percent >= 85.0 || cpu_psi >= 5.0 {
-        findings.push((1, "high", "cpu", "CPU capacity or run queue pressure is high".into(), format!("tree CPU utilization {cpu_percent:.1}%; CPU PSI {cpu_psi:.1}%"), "Inspect the Hotspots view, then run the TMA scenario or `perf sched timehist` to separate pipeline stalls from scheduling delay.".into(), "mixed", tree_quality));
-    } else {
-        findings.push((10, "info", "cpu", "CPU capacity has headroom".into(), format!("tree CPU utilization {cpu_percent:.1}%; CPU PSI {cpu_psi:.1}%"), "Use Hotspots to confirm where CPU time is spent before enabling a higher-frequency profile.".into(), "process_tree", tree_quality));
+    struct Finding {
+        severity: &'static str,
+        impact: f64,
+        tie_order: u8,
+        resource: &'static str,
+        finding: String,
+        evidence: String,
+        recommendation: String,
+        scope: &'static str,
+        quality: &'static str,
     }
-    if memory_percent >= 85.0 || major_faults > 0.0 || oom_kills > 0.0 {
-        findings.push((2, "high", "memory", "Memory capacity or paging pressure is visible".into(), format!("peak tree memory {:.1} MiB ({memory_percent:.1}% of host); major faults {major_faults:.0}; OOM kills {oom_kills:.0}", rss / 1048576.0), "Run `mperf record --scenario mem` and inspect allocation lifetime, working set, locality, and DRAM traffic.".into(), "mixed", if cgroup_memory > 0.0 { "exact_process_tree" } else { "best_effort" }));
+
+    let severity_tier = |severity: &str| match severity {
+        "high" => 0_u8,
+        "medium" => 1_u8,
+        _ => 2_u8,
+    };
+
+    let mut findings = Vec::<Finding>::new();
+    if cpu_percent >= 85.0 || cpu_psi >= 5.0 {
+        findings.push(Finding {
+            severity: "high",
+            impact: cpu_percent.max(cpu_psi * 10.0),
+            tie_order: 1,
+            resource: "cpu",
+            finding: "CPU capacity or run queue pressure is high".into(),
+            evidence: format!("tree CPU utilization {cpu_percent:.1}%; CPU PSI {cpu_psi:.1}%"),
+            recommendation: "Inspect the Hotspots view, then run the TMA scenario or `perf sched timehist` to separate pipeline stalls from scheduling delay.".into(),
+            scope: "mixed",
+            quality: tree_quality,
+        });
+    } else {
+        findings.push(Finding {
+            severity: "info",
+            impact: cpu_percent,
+            tie_order: 10,
+            resource: "cpu",
+            finding: "CPU capacity has headroom".into(),
+            evidence: format!("tree CPU utilization {cpu_percent:.1}%; CPU PSI {cpu_psi:.1}%"),
+            recommendation: "Use Hotspots to confirm where CPU time is spent before enabling a higher-frequency profile.".into(),
+            scope: "process_tree",
+            quality: tree_quality,
+        });
+    }
+
+    // Ignore trivial startup page faults: require sustained or non-trivial
+    // paging volume before raising a high-severity memory pressure finding.
+    let major_faults_per_s = major_faults / duration_s.max(1.0);
+    let paging_pressure =
+        major_faults >= 50.0 || (major_faults >= 10.0 && major_faults_per_s >= 10.0);
+    if memory_percent >= 85.0 || paging_pressure || oom_kills > 0.0 {
+        let impact = if oom_kills > 0.0 {
+            100.0
+        } else {
+            memory_percent.max((major_faults_per_s * 2.0).min(100.0))
+        };
+        findings.push(Finding {
+            severity: "high",
+            impact,
+            tie_order: 2,
+            resource: "memory",
+            finding: "Memory capacity or paging pressure is visible".into(),
+            evidence: format!(
+                "peak tree memory {:.1} MiB ({memory_percent:.1}% of host); major faults {major_faults:.0} ({major_faults_per_s:.1}/s); OOM kills {oom_kills:.0}",
+                rss / 1048576.0
+            ),
+            recommendation: "Run `mperf record --scenario mem` and inspect allocation lifetime, working set, locality, and DRAM traffic.".into(),
+            scope: "mixed",
+            quality: if cgroup_memory > 0.0 {
+                "exact_process_tree"
+            } else {
+                "best_effort"
+            },
+        });
     }
     if read_gbps + write_gbps > 0.0 {
-        findings.push((20, "info", "memory", "System DRAM traffic was measurable".into(), format!("average {:.2} GB/s read and {:.2} GB/s write", read_gbps, write_gbps), "Treat this as system-scoped. Run the memory scenario when workload-specific traffic and a sustainable bandwidth comparison are needed.".into(), "system_during_target", "exact_system"));
+        findings.push(Finding {
+            severity: "info",
+            impact: read_gbps + write_gbps,
+            tie_order: 20,
+            resource: "memory",
+            finding: "System DRAM traffic was measurable".into(),
+            evidence: format!(
+                "average {:.2} GB/s read and {:.2} GB/s write",
+                read_gbps, write_gbps
+            ),
+            recommendation: "Treat this as system-scoped. Run the memory scenario when workload-specific traffic and a sustainable bandwidth comparison are needed.".into(),
+            scope: "system_during_target",
+            quality: "exact_system",
+        });
     }
     if disk_busy >= 80.0 {
-        findings.push((3, "high", "disk", "A block device was highly utilized".into(), format!("maximum device busy estimate {disk_busy:.1}%"), "Use `iostat -xz 1` and BPF block latency tracing (`biolatency`/`biosnoop`) to identify the device and I/O path.".into(), "system_during_target", "exact_system"));
+        findings.push(Finding {
+            severity: "high",
+            impact: disk_busy,
+            tie_order: 3,
+            resource: "disk",
+            finding: "A block device was highly utilized".into(),
+            evidence: format!("maximum device busy estimate {disk_busy:.1}%"),
+            recommendation: "Use `iostat -xz 1` and BPF block latency tracing (`biolatency`/`biosnoop`) to identify the device and I/O path.".into(),
+            scope: "system_during_target",
+            quality: "exact_system",
+        });
     }
-    if network_utilization >= 70.0 || network_errors > 0.0 || tcp_retransmits > 0.0 {
-        findings.push((4, "medium", "network", "Network utilization or reliability needs attention".into(), format!("maximum known-link utilization {network_utilization:.1}%; {network_errors:.0} host interface errors/drops; {tcp_retransmits:.0} attributed TCP retransmits"), "Inspect `ip -s link`, `ss -ti`, retransmits, and then capture packets on the affected interface if needed.".into(), "mixed", if tcp_retransmits > 0.0 { "attributed" } else { "exact_system" }));
+
+    // Gate unattributed host NIC errors/drops on non-trivial traffic and error
+    // rate so ambient host drops do not fire on offline local workloads.
+    let network_error_rate = network_errors / duration_s.max(1.0);
+    let significant_host_errors = network_errors >= 10.0
+        && network_error_rate >= 5.0
+        && (network_utilization >= 1.0 || network_bytes >= 1_000_000.0);
+    if network_utilization >= 70.0 || tcp_retransmits > 0.0 || significant_host_errors {
+        findings.push(Finding {
+            severity: "medium",
+            impact: network_utilization.max(tcp_retransmits).max(network_error_rate),
+            tie_order: 4,
+            resource: "network",
+            finding: "Network utilization or reliability needs attention".into(),
+            evidence: format!(
+                "maximum known-link utilization {network_utilization:.1}%; {network_errors:.0} host interface errors/drops; {tcp_retransmits:.0} attributed TCP retransmits"
+            ),
+            recommendation: "Inspect `ip -s link`, `ss -ti`, retransmits, and then capture packets on the affected interface if needed.".into(),
+            scope: "mixed",
+            quality: if tcp_retransmits > 0.0 {
+                "attributed"
+            } else {
+                "exact_system"
+            },
+        });
     }
 
     let throttle_events = metric_delta_sum(tables, &["throttle_events"]);
+    let cpufreq_degraded = host_telemetry_degraded(tables);
     let slowest = slowest_cpu_cluster(tables);
-    if let Some((id, frequency, frequency_max)) = slowest
-        && (throttle_events > 0.0 || frequency < frequency_max * 0.9)
-    {
-        findings.push((5, "high", "cpu", "The host clocked below its ceiling".into(), format!("{id} averaged {:.2} GHz of its {:.2} GHz ceiling; {throttle_events:.0} throttle events during the run", frequency / 1e9, frequency_max / 1e9), "Check cooling, the power limits (`cpupower frequency-info`, RAPL/`platform_profile`) and the governor before micro-optimizing: every counter in this recording was measured at the reduced clock.".into(), "system_during_target", "exact_system"));
+    if let Some((id, frequency, frequency_max)) = slowest {
+        let shortfall_pct = ((1.0 - frequency / frequency_max) * 100.0).max(0.0);
+        if throttle_events > 0.0 || (frequency < frequency_max * 0.9 && !cpufreq_degraded) {
+            findings.push(Finding {
+                severity: "high",
+                impact: shortfall_pct.max(throttle_events),
+                tie_order: 5,
+                resource: "cpu",
+                finding: "The host clocked below its ceiling".into(),
+                evidence: format!(
+                    "{id} averaged {:.2} GHz of its {:.2} GHz ceiling; {throttle_events:.0} throttle events during the run",
+                    frequency / 1e9,
+                    frequency_max / 1e9
+                ),
+                recommendation: "Check cooling, the power limits (`cpupower frequency-info`, RAPL/`platform_profile`) and the governor before micro-optimizing: every counter in this recording was measured at the reduced clock.".into(),
+                scope: "system_during_target",
+                quality: "exact_system",
+            });
+        } else if frequency < frequency_max * 0.9 && cpufreq_degraded {
+            findings.push(Finding {
+                severity: "info",
+                impact: shortfall_pct,
+                tie_order: 30,
+                resource: "cpu",
+                finding: "Clock-ceiling check downgraded due to unreliable cpufreq readings".into(),
+                evidence: format!(
+                    "{id} averaged {:.2} GHz of its {:.2} GHz ceiling, but host_telemetry discarded invalid cpufreq readings and observed 0 hardware throttle events",
+                    frequency / 1e9,
+                    frequency_max / 1e9
+                ),
+                recommendation: "Verify actual CPU frequency with hardware APERF/MPERF or `turbostat` before concluding thermal or power throttling.".into(),
+                scope: "system_during_target",
+                quality: "best_effort",
+            });
+        }
     }
 
     let mut unavailable = tables.connection().prepare(
@@ -338,29 +483,66 @@ fn write_findings(tables: &Tables, info: &RecordInfo) -> Result<()> {
         })?
         .collect::<store::duckdb::Result<Vec<_>>>()?;
     for (name, state, message) in degraded {
-        findings.push((90, "info", "coverage", format!("Collector {name} is {state}"), message, "Use the recorded fallback data or grant the documented kernel capabilities before repeating a latency-attributed snapshot.".into(), "collector", "unavailable"));
+        findings.push(Finding {
+            severity: "info",
+            impact: 0.0,
+            tie_order: 90,
+            resource: "coverage",
+            finding: format!("Collector {name} is {state}"),
+            evidence: message,
+            recommendation: "Use the recorded fallback data or grant the documented kernel capabilities before repeating a latency-attributed snapshot.".into(),
+            scope: "collector",
+            quality: "unavailable",
+        });
     }
-    findings.sort_by_key(|finding| finding.0);
+    findings.sort_by(|left, right| {
+        severity_tier(left.severity)
+            .cmp(&severity_tier(right.severity))
+            .then_with(|| right.impact.total_cmp(&left.impact))
+            .then_with(|| left.tie_order.cmp(&right.tie_order))
+            .then_with(|| left.finding.cmp(&right.finding))
+    });
 
     let mut columns = Columns::default();
     columns.i64("rank", (1..=findings.len() as i64).collect::<Vec<_>>());
     columns.text(
         "severity",
-        findings.iter().map(|f| f.1.to_owned()).collect(),
+        findings.iter().map(|f| f.severity.to_owned()).collect(),
     );
     columns.text(
         "resource",
-        findings.iter().map(|f| f.2.to_owned()).collect(),
+        findings.iter().map(|f| f.resource.to_owned()).collect(),
     );
-    columns.text("finding", findings.iter().map(|f| f.3.clone()).collect());
-    columns.text("evidence", findings.iter().map(|f| f.4.clone()).collect());
+    columns.text(
+        "finding",
+        findings.iter().map(|f| f.finding.clone()).collect(),
+    );
+    columns.text(
+        "evidence",
+        findings.iter().map(|f| f.evidence.clone()).collect(),
+    );
     columns.text(
         "recommendation",
-        findings.iter().map(|f| f.5.clone()).collect(),
+        findings.iter().map(|f| f.recommendation.clone()).collect(),
     );
-    columns.text("scope", findings.iter().map(|f| f.6.to_owned()).collect());
-    columns.text("quality", findings.iter().map(|f| f.7.to_owned()).collect());
+    columns.text(
+        "scope",
+        findings.iter().map(|f| f.scope.to_owned()).collect(),
+    );
+    columns.text(
+        "quality",
+        findings.iter().map(|f| f.quality.to_owned()).collect(),
+    );
     tables.write("snapshot_findings", columns.finish()?)
+}
+
+fn host_telemetry_degraded(tables: &Tables) -> bool {
+    tables
+        .scalar_f64(
+            "SELECT COUNT(*) FROM snapshot_collectors
+             WHERE name = 'host_telemetry' AND status <> 'available'",
+        )
+        .is_some_and(|count| count > 0.0)
 }
 
 fn max_metric(tables: &Tables, metric: &str) -> f64 {

@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# End-to-end checks for P1 reliability fixes:
+# - FIFO region gating (--delay -1 --control fifo:CTL,ACK) for record and stat
+# - Sampling rate control (-F <hz> and -c <period>) and CLI validation
+# - Multi-process child tracking (MMAP2/FORK) and (pid, ip) keying across ASLR
+# - Outer vs inlined leaf attribution in proc_map and hotspots
+# shellcheck source=checks/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+[[ "$(uname -s)" == Linux ]] || skip "not a Linux host"
+command -v cc >/dev/null || fail "cc is required for P1 checks"
+
+# 1. CLI validation for -F / -c / --delay / --control (runs even without PMU).
+if "${mperf}" record -s snapshot -F 0 -o "${CHECK_WORK}/bad-f0" -- /bin/true >/dev/null 2>&1; then
+    fail "record -F 0 unexpectedly succeeded"
+fi
+if "${mperf}" record -s snapshot -c 0 -o "${CHECK_WORK}/bad-c0" -- /bin/true >/dev/null 2>&1; then
+    fail "record -c 0 unexpectedly succeeded"
+fi
+if "${mperf}" record -s snapshot -F 100 -c 100000 -o "${CHECK_WORK}/bad-fc" -- /bin/true >/dev/null 2>&1; then
+    fail "record -F + -c conflict unexpectedly succeeded"
+fi
+if "${mperf}" record -s snapshot --delay -1 -o "${CHECK_WORK}/bad-d1" -- /bin/true >/dev/null 2>&1; then
+    fail "record --delay -1 without --control unexpectedly succeeded"
+fi
+if "${mperf}" stat --delay -1 -- /bin/true >/dev/null 2>&1; then
+    fail "stat --delay -1 without --control unexpectedly succeeded"
+fi
+note "CLI validation rejects invalid -F/-c/--delay/--control combinations"
+
+require_pmu
+
+# 2. Build a tiny C workload for FIFO gating + inlined leaf vs outer attribution.
+gate_src="${CHECK_WORK}/bin/gate_workload.c"
+gate_bin="${CHECK_WORK}/bin/gate_workload"
+cat > "${gate_src}" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static volatile uint64_t sink = 0;
+
+static inline __attribute__((always_inline)) uint64_t inlined_hot_leaf(uint64_t x) {
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    return x + 1;
+}
+
+__attribute__((noinline)) void setup_burn(uint64_t iters) {
+    uint64_t x = 1;
+    for (uint64_t i = 0; i < iters; i++) {
+        x = (x * 6364136223846793005ULL) + 1442695040888963407ULL;
+    }
+    sink ^= x;
+}
+
+__attribute__((noinline)) void measured_outer_fn(uint64_t iters) {
+    uint64_t x = 2;
+    for (uint64_t i = 0; i < iters; i++) {
+        x = inlined_hot_leaf(x);
+    }
+    sink ^= x;
+}
+
+static void send_cmd(const char *ctl, const char *ack, const char *cmd) {
+    FILE *f = fopen(ctl, "w");
+    if (!f) {
+        perror("fopen ctl");
+        exit(2);
+    }
+    fprintf(f, "%s\n", cmd);
+    fclose(f);
+    if (ack) {
+        FILE *a = fopen(ack, "r");
+        if (!a) {
+            perror("fopen ack");
+            exit(2);
+        }
+        char buf[32] = {0};
+        if (!fgets(buf, sizeof(buf), a) || strncmp(buf, "ack", 3) != 0) {
+            fprintf(stderr, "unexpected ack: %s\n", buf);
+            exit(3);
+        }
+        fclose(a);
+    }
+}
+
+int main(int argc, char **argv) {
+    uint64_t setup_iters = 40000000ULL;
+    uint64_t measured_iters = 80000000ULL;
+    if (argc >= 3) {
+        const char *ctl = argv[1];
+        const char *ack = argv[2];
+        setup_burn(setup_iters);
+        send_cmd(ctl, ack, "enable");
+        measured_outer_fn(measured_iters);
+        send_cmd(ctl, ack, "disable");
+        setup_burn(setup_iters);
+    } else {
+        measured_outer_fn(measured_iters);
+    }
+    return sink == 0 ? 1 : 0;
+}
+EOF
+cc -O2 -g -fno-omit-frame-pointer -o "${gate_bin}" "${gate_src}" \
+    || fail "failed to compile gate_workload.c"
+
+# 2a. FIFO-gated mperf record -s snapshot with -F 2000: setup_burn must be gated out.
+ctl_fifo="${CHECK_WORK}/ctl.fifo"
+ack_fifo="${CHECK_WORK}/ack.fifo"
+mkfifo "${ctl_fifo}" "${ack_fifo}"
+gated_dir="${CHECK_WORK}/rec-gated"
+"${mperf}" record -s snapshot -F 2000 --delay -1 --control "fifo:${ctl_fifo},${ack_fifo}" \
+    -o "${gated_dir}" -- "${gate_bin}" "${ctl_fifo}" "${ack_fifo}" \
+    >"${gated_dir}.out" 2>"${gated_dir}.err" \
+    || { cat "${gated_dir}.err" >&2; fail "FIFO-gated record failed"; }
+assert_sql "${gated_dir}" "
+  SELECT COUNT(*) FILTER (WHERE outer_func_name = 'measured_outer_fn') > 0 AS measured_sampled,
+         COUNT(*) FILTER (WHERE outer_func_name = 'setup_burn') = 0 AS setup_excluded
+  FROM hotspots"
+assert_sql "${gated_dir}" "
+  SELECT COUNT(*) FILTER (WHERE outer_func_name = 'measured_outer_fn') > 0 AS has_outer,
+         COUNT(*) FILTER (WHERE outer_func_name = 'measured_outer_fn' AND leaf_func_name = 'inlined_hot_leaf') > 0
+           AS has_inlined_leaf
+  FROM proc_map"
+note "FIFO gating excluded setup_burn and exposed outer_func_name + leaf_func_name"
+
+# 2b. FIFO-gated mperf stat.
+stat_err="${CHECK_WORK}/stat-gated.err"
+"${mperf}" stat --delay -1 --control "fifo:${ctl_fifo},${ack_fifo}" \
+    -- "${gate_bin}" "${ctl_fifo}" "${ack_fifo}" >/dev/null 2>"${stat_err}" \
+    || { cat "${stat_err}" >&2; fail "FIFO-gated stat failed"; }
+grep -q "cycles:u" "${stat_err}" \
+    || { cat "${stat_err}" >&2; fail "FIFO-gated stat missing cycles:u"; }
+note "FIFO-gated stat collected counters for the gated region"
+
+# 3. Fixed period sampling (-c).
+period_dir="${CHECK_WORK}/rec-period"
+"${mperf}" record -s snapshot -c 500000 -o "${period_dir}" -- "${gate_bin}" \
+    >"${period_dir}.out" 2>"${period_dir}.err" \
+    || { cat "${period_dir}.err" >&2; fail "record -c 500000 failed"; }
+assert_sql "${period_dir}" "SELECT COUNT(*) > 0 AS has_samples FROM pmu_counters"
+note "record -c <period> captured samples"
+
+# 4. Multi-process child tracking + (pid, ip) keying + multi-PID ASLR disassembly.
+mp_dir="${CHECK_WORK}/rec-multiprocess"
+mp_scenario="tma"
+if ! "${mperf}" record -s tma -F 1000 -o "${mp_dir}" -- \
+    /bin/sh -c "\"${gate_bin}\" & \"${gate_bin}\" & wait" \
+    >"${mp_dir}.out" 2>"${mp_dir}.err"; then
+    if grep -q "needs hardware counters this host cannot open" "${mp_dir}.err"; then
+        mp_scenario="snapshot"
+        rm -rf "${mp_dir}"
+        "${mperf}" record -s snapshot -F 1000 -o "${mp_dir}" -- \
+            /bin/sh -c "\"${gate_bin}\" & \"${gate_bin}\" & wait" \
+            >"${mp_dir}.out" 2>"${mp_dir}.err" \
+            || { cat "${mp_dir}.err" >&2; fail "multi-process snapshot record failed"; }
+    else
+        cat "${mp_dir}.err" >&2
+        fail "multi-process tma record failed"
+    fi
+fi
+assert_sql "${mp_dir}" "
+  SELECT MAX(dropped_unmapped_pid_samples) = 0 AS no_dropped_child_pids,
+         MAX(retained_samples) > 0 AS has_samples
+  FROM recording_validity"
+assert_sql "${mp_dir}" "
+  SELECT COUNT(DISTINCT pid) >= 2 AS tracked_multiple_pids
+  FROM proc_map
+  WHERE outer_func_name = 'measured_outer_fn'"
+assert_sql "${mp_dir}" "
+  SELECT COUNT(DISTINCT pid) >= 2 AS metadata_per_pid
+  FROM assembly_module_metadata
+  WHERE module_path = '${gate_bin}'"
+assert_sql "${mp_dir}" "
+  SELECT COUNT(DISTINCT s.pid) >= 2 AS both_pids_join_assembly
+  FROM assembly_samples s
+  JOIN assembly_lines l
+    ON l.module_path = s.module_path AND l.runtime_address = s.address
+  WHERE s.module_path = '${gate_bin}'"
+note "multi-process ${mp_scenario} tracked children with zero dropped PIDs and per-(pid, ip) assembly"

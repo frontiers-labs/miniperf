@@ -90,6 +90,17 @@ pub trait Source {
     /// Begins measuring.
     fn start(&mut self, context: &SessionContext) -> anyhow::Result<()>;
 
+    /// Dynamically enables measurement after starting disabled (for `--delay`
+    /// and `--control` gating). Sources without gating support ignore this.
+    fn enable(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Dynamically pauses measurement without shutting down the source.
+    fn disable(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Stops measuring and reports what was delivered.
     fn stop(&mut self, context: &SessionContext) -> Vec<SourceStatus>;
 }

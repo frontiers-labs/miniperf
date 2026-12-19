@@ -70,8 +70,27 @@ fn scenario_name(scenario: Scenario) -> String {
 pub struct RecordOptions {
     pub roofline: roofline::Options,
     pub duration: Option<std::time::Duration>,
+    pub cadence: Option<libprof::SampleCadence>,
+    pub delay_ms: Option<i64>,
+    pub control: Option<libprof::ControlSpec>,
     pub stack_size: Option<u32>,
     pub allocations: crate::source::AllocationMode,
+}
+
+struct SamplingControls<'a> {
+    duration: Option<std::time::Duration>,
+    cadence: Option<libprof::SampleCadence>,
+    delay_ms: Option<i64>,
+    control: Option<&'a libprof::ControlSpec>,
+    stack_size: Option<u32>,
+    allocations: crate::source::AllocationMode,
+}
+
+struct RecordingOutcome {
+    info: ScenarioInfo,
+    collectors: Vec<mperf_data::SnapshotCollectorStatus>,
+    lost_samples: u64,
+    effective_sample_freq: Option<u64>,
 }
 
 pub async fn do_record(
@@ -84,6 +103,9 @@ pub async fn do_record(
     let RecordOptions {
         roofline: roofline_options,
         duration,
+        cadence,
+        delay_ms,
+        control,
         stack_size,
         allocations,
     } = options;
@@ -156,15 +178,21 @@ pub async fn do_record(
     // Returning straight out of here left it flushing into a directory the
     // caller was already tearing down, and the truncated segment it wrote was
     // indistinguishable from a recording.
+    let sampling_controls = SamplingControls {
+        duration,
+        cadence,
+        delay_ms,
+        control: control.as_ref(),
+        stack_size,
+        allocations,
+    };
     let recorded = match scenario {
         Scenario::Snapshot => snapshot(
             dispatcher.clone(),
             pid,
             &command,
             output_directory,
-            duration,
-            stack_size,
-            allocations,
+            &sampling_controls,
         ),
         Scenario::Mem if pid.is_some() => Err(anyhow::anyhow!(
             "record mem requires a command and does not support --pid"
@@ -176,7 +204,12 @@ pub async fn do_record(
             output_directory,
         )
         .await
-        .map(|info| (info, Vec::new(), 0)),
+        .map(|info| RecordingOutcome {
+            info,
+            collectors: Vec::new(),
+            lost_samples: 0,
+            effective_sample_freq: Some(libprof::DEFAULT_SAMPLE_FREQUENCY_HZ),
+        }),
         Scenario::Roofline => roofline::record(
             &roofline_options,
             dispatcher.clone(),
@@ -184,15 +217,18 @@ pub async fn do_record(
             output_directory,
         )
         .await
-        .map(|info| (info, Vec::new(), 0)),
+        .map(|info| RecordingOutcome {
+            info,
+            collectors: Vec::new(),
+            lost_samples: 0,
+            effective_sample_freq: Some(libprof::DEFAULT_SAMPLE_FREQUENCY_HZ),
+        }),
         Scenario::TMA => topdown(
             dispatcher.clone(),
             pid,
             &command,
             output_directory,
-            duration,
-            stack_size,
-            allocations,
+            &sampling_controls,
         ),
     };
 
@@ -200,7 +236,12 @@ pub async fn do_record(
 
     join_handle.join().await?;
 
-    let (info, collectors, lost_samples) = recorded?;
+    let RecordingOutcome {
+        info,
+        collectors,
+        lost_samples,
+        effective_sample_freq,
+    } = recorded?;
 
     let json_command = if !command.is_empty() {
         Some(command.clone())
@@ -219,17 +260,23 @@ pub async fn do_record(
         })
         .collect();
 
+    let sampling_frequency_hz = match cadence {
+        Some(libprof::SampleCadence::Period(_)) => None,
+        Some(libprof::SampleCadence::Frequency(hz)) => effective_sample_freq.or(Some(hz)),
+        None => effective_sample_freq.or(Some(if scenario == Scenario::Snapshot {
+            crate::source::SNAPSHOT_SAMPLE_FREQUENCY_HZ
+        } else {
+            libprof::DEFAULT_SAMPLE_FREQUENCY_HZ
+        })),
+    };
+
     let ri = RecordInfo {
         format_version: mperf_data::CURRENT_FORMAT_VERSION,
         scenario,
         command: json_command,
         cpu_model,
         cpu_vendor,
-        sampling_frequency_hz: Some(if scenario == Scenario::Snapshot {
-            crate::source::SNAPSHOT_SAMPLE_FREQUENCY_HZ
-        } else {
-            libprof::DEFAULT_SAMPLE_FREQUENCY_HZ
-        }),
+        sampling_frequency_hz,
         cpu_clock_source: Some(if cfg!(any(target_os = "macos", target_os = "linux")) {
             CpuClockSource::SampledOccupancy
         } else {
@@ -304,17 +351,27 @@ fn snapshot(
     pid: Option<u32>,
     command: &[String],
     output_directory: &Path,
-    duration: Option<std::time::Duration>,
-    stack_size: Option<u32>,
-    allocations: crate::source::AllocationMode,
-) -> Result<(ScenarioInfo, Vec<mperf_data::SnapshotCollectorStatus>, u64)> {
+    controls: &SamplingControls<'_>,
+) -> Result<RecordingOutcome> {
     if pid.is_none() && command.is_empty() {
         anyhow::bail!("record snapshot requires a command or --pid");
     }
 
+    let start_disabled = controls.delay_ms.is_some_and(|ms| ms != 0);
+    let mut control_channel = controls
+        .control
+        .map(libprof::ControlChannel::open)
+        .transpose()
+        .context("failed to open --control channel")?;
+
     let pass = Pass {
         name: "snapshot",
-        pmu: crate::source::pmu_sampling_source(Scenario::Snapshot, stack_size),
+        pmu: crate::source::pmu_sampling_source(
+            Scenario::Snapshot,
+            controls.stack_size,
+            controls.cadence,
+            start_disabled,
+        ),
         optional: vec![
             Box::new(libprof::InternalEventsSource),
             Box::new(libprof::HostTelemetrySource::default()),
@@ -323,7 +380,7 @@ fn snapshot(
         ],
     };
     let mut pass = pass;
-    if let Some(every) = allocations.stack_every() {
+    if let Some(every) = controls.allocations.stack_every() {
         pass.optional
             .push(Box::new(libprof::AllocationSource::new(every)));
     }
@@ -352,10 +409,19 @@ fn snapshot(
     }
 
     pass.start(&context)?;
-    let wait_result = wait_for_target(&dispatcher, process.as_deref(), recorded_pid, duration);
+    let wait_result = wait_for_target(
+        &dispatcher,
+        &mut pass,
+        process.as_deref(),
+        recorded_pid,
+        controls.duration,
+        controls.delay_ms,
+        control_channel.as_mut(),
+    );
     let statuses = pass.stop(&context);
     let stop_reason = wait_result?;
     let lost_samples = pass.lost_samples();
+    let effective_sample_freq = pass.effective_sample_rate();
     warn_if_sample_rate_lowered(&pass);
     let recorded_counters = pass.recorded_counters();
     let collectors: Vec<mperf_data::SnapshotCollectorStatus> = statuses
@@ -372,8 +438,8 @@ fn snapshot(
     // A host that exposes its process tree measures every descendant; one that
     // does not measures the root, and the scope says which happened.
     let tree = libprof::process_tree(recorded_pid).is_some();
-    Ok((
-        ScenarioInfo::Snapshot(mperf_data::SnapshotInfo {
+    Ok(RecordingOutcome {
+        info: ScenarioInfo::Snapshot(mperf_data::SnapshotInfo {
             pid: recorded_pid as i32,
             counters: recorded_counters,
             scope: match (tree, pid.is_some()) {
@@ -389,26 +455,40 @@ fn snapshot(
         }),
         collectors,
         lost_samples,
-    ))
+        effective_sample_freq,
+    })
 }
 
 /// Wait for the measured workload to finish, publishing module maps for every
-/// process that joins it, and report why the recording stopped.
+/// process that joins it, applying `--delay`/`--control` gating, and reporting
+/// why the recording stopped.
 fn wait_for_target(
     dispatcher: &Arc<EventDispatcher>,
+    pass: &mut crate::source::ResolvedPass,
     process: Option<&Process>,
     root_pid: u32,
     duration: Option<std::time::Duration>,
+    delay_ms: Option<i64>,
+    mut control: Option<&mut libprof::ControlChannel>,
 ) -> Result<String> {
     let interrupt = libprof::InterruptGuard::install();
     let started = std::time::Instant::now();
     let mut known_pids = HashSet::new();
     let mut root_waited = false;
+    let mut delay_pending = delay_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| std::time::Duration::from_millis(ms as u64));
     if let Some(process) = process {
         process.cont().context("failed to execute target command")?;
         publish_process_maps(dispatcher, root_pid);
     }
     loop {
+        if let Some(delay) = delay_pending
+            && started.elapsed() >= delay
+        {
+            pass.enable()?;
+            delay_pending = None;
+        }
         let tree = libprof::process_tree(root_pid);
         for member in tree.iter().flatten() {
             if known_pids.insert((member.pid, member.start_ticks)) {
@@ -457,7 +537,52 @@ fn wait_for_target(
             }
             return Ok("duration".to_string());
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        if let Some(channel) = control.as_deref_mut() {
+            let mut wait = std::time::Duration::from_millis(20);
+            if let Some(delay) = delay_pending {
+                wait = wait.min(delay.saturating_sub(started.elapsed()));
+            }
+            while let Some(cmd) = channel.poll_command(wait)? {
+                wait = std::time::Duration::ZERO;
+                match cmd {
+                    libprof::ControlCommand::Enable => {
+                        delay_pending = None;
+                        pass.enable()?;
+                        channel.ack()?;
+                    }
+                    libprof::ControlCommand::Disable => {
+                        delay_pending = None;
+                        pass.disable()?;
+                        channel.ack()?;
+                    }
+                    libprof::ControlCommand::Stop => {
+                        let _ = pass.disable();
+                        let _ = channel.ack();
+                        if let Some(process) = process {
+                            terminate(process, root_pid);
+                            if !root_waited {
+                                let _ = process.wait();
+                            }
+                        }
+                        return Ok("control_stop".to_string());
+                    }
+                    libprof::ControlCommand::Ping => {
+                        channel.ack()?;
+                    }
+                    libprof::ControlCommand::Unknown(other) => {
+                        eprintln!("Warning: ignoring unknown control command '{other}'");
+                    }
+                }
+            }
+        } else {
+            let mut sleep_for = std::time::Duration::from_millis(50);
+            if let Some(delay) = delay_pending {
+                sleep_for = sleep_for.min(delay.saturating_sub(started.elapsed()));
+            }
+            if !sleep_for.is_zero() {
+                std::thread::sleep(sleep_for);
+            }
+        }
     }
 }
 
@@ -530,10 +655,8 @@ fn topdown(
     pid: Option<u32>,
     command: &[String],
     output_directory: &Path,
-    duration: Option<std::time::Duration>,
-    stack_size: Option<u32>,
-    allocations: crate::source::AllocationMode,
-) -> Result<(ScenarioInfo, Vec<mperf_data::SnapshotCollectorStatus>, u64)> {
+    controls: &SamplingControls<'_>,
+) -> Result<RecordingOutcome> {
     if pid.is_none() && command.is_empty() {
         anyhow::bail!("record tma requires a command or --pid");
     }
@@ -544,6 +667,13 @@ fn topdown(
     // The original TMA collector sampled the deduplicated event set once.
     get_tma_counter_groups(&scenario)?;
 
+    let start_disabled = controls.delay_ms.is_some_and(|ms| ms != 0);
+    let mut control_channel = controls
+        .control
+        .map(libprof::ControlChannel::open)
+        .transpose()
+        .context("failed to open --control channel")?;
+
     // TMA uses the same sampling engine and attribution mode as Snapshot.
     // Only the counter set differs.
     // Precise memory samples (PEBS/IBS/SPE) run in their own event slots and do
@@ -551,15 +681,20 @@ fn topdown(
     // instruction-level memory attribution for free where the host has it.
     let pass = Pass {
         name: "tma",
-        pmu: crate::source::pmu_sampling_source(Scenario::TMA, stack_size),
+        pmu: crate::source::pmu_sampling_source(
+            Scenario::TMA,
+            controls.stack_size,
+            controls.cadence,
+            start_disabled,
+        ),
         optional: vec![
             Box::new(libprof::InternalEventsSource),
-            Box::new(libprof::PreciseMemorySource::default()),
+            Box::new(libprof::PreciseMemorySource::default().start_disabled(start_disabled)),
             Box::new(libprof::HostTelemetrySource::default()),
         ],
     };
     let mut pass = pass;
-    if let Some(every) = allocations.stack_every() {
+    if let Some(every) = controls.allocations.stack_every() {
         pass.optional
             .push(Box::new(libprof::AllocationSource::new(every)));
     }
@@ -598,10 +733,19 @@ fn topdown(
         );
     }
 
-    let wait_result = wait_for_target(&dispatcher, process.as_deref(), recorded_pid, duration);
+    let wait_result = wait_for_target(
+        &dispatcher,
+        &mut pass,
+        process.as_deref(),
+        recorded_pid,
+        controls.duration,
+        controls.delay_ms,
+        control_channel.as_mut(),
+    );
     let statuses = pass.stop(&context);
     wait_result?;
     let lost_samples = pass.lost_samples();
+    let effective_sample_freq = pass.effective_sample_rate();
     for status in statuses
         .iter()
         .filter(|status| status.status != "available")
@@ -609,8 +753,8 @@ fn topdown(
         eprintln!("Warning: {}: {}", status.name, status.message);
     }
 
-    Ok((
-        ScenarioInfo::TMA(mperf_data::TMAInfo {
+    Ok(RecordingOutcome {
+        info: ScenarioInfo::TMA(mperf_data::TMAInfo {
             pid: recorded_pid as i32,
             counters: recorded_counters,
             groups: scenario.groups,
@@ -619,7 +763,8 @@ fn topdown(
             constants: scenario.constants,
             ui: scenario.ui,
         }),
-        statuses,
+        collectors: statuses,
         lost_samples,
-    ))
+        effective_sample_freq,
+    })
 }

@@ -542,16 +542,22 @@ impl MetricsTableTab {
             }
             let conn = session.connection();
 
+            let has_pid = session.columns("proc_map").iter().any(|col| col == "pid");
+            let join_clause = if has_pid {
+                "INNER JOIN proc_map ON proc_map.pid = pmu_counters.process_id AND proc_map.ip = pmu_counters.ip"
+            } else {
+                "INNER JOIN proc_map ON proc_map.ip = pmu_counters.ip"
+            };
             let mut module_stmt = conn
-                .prepare(
+                .prepare(&format!(
                     "SELECT proc_map.module_path AS module_path, SUM(pmu_counters.pmu_cycles) AS total_cycles
                      FROM pmu_counters
-                     INNER JOIN proc_map ON proc_map.ip = pmu_counters.ip
+                     {join_clause}
                      WHERE proc_map.func_name = ?
                      GROUP BY proc_map.module_path
                      ORDER BY total_cycles DESC
                      LIMIT 1",
-                )
+                ))
                 .map_err(|err| err.to_string())?;
             let module_path = {
                 let mut rows = module_stmt

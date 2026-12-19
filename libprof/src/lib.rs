@@ -6,6 +6,7 @@
 
 mod allocation;
 mod capabilities;
+mod control;
 mod cpu_family;
 #[cfg(feature = "criterion")]
 mod criterion_measurement;
@@ -26,14 +27,15 @@ mod unwind;
 pub use allocation::{Allocation, AllocationAttribution, AllocationOperation};
 
 pub use capabilities::{capabilities, Capabilities, PmuDevice};
+pub use control::{ControlChannel, ControlCommand, ControlSpec};
 pub use cpu_family::{host_cpu_description, host_metrics};
 #[cfg(feature = "criterion")]
 pub use criterion_measurement::CriterionCounter;
 pub use driver::{inherited_sampling_supported, mem_sampling_driver};
 pub use driver::{
     list_supported_counters, CoScheduled, CoreId, CounterEntry, CounterResult, CounterValue,
-    CountingDriver, CountingDriverBuilder, DriverKind, MeasurementQuality, SamplingDriver,
-    SamplingDriverBuilder, UnwindMode,
+    CountingDriver, CountingDriverBuilder, DriverKind, MeasurementQuality, SampleCadence,
+    SamplingDriver, SamplingDriverBuilder, UnwindMode,
 };
 #[cfg(feature = "criterion")]
 pub use event_timer::CounterCheckpoint;

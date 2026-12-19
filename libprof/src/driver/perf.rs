@@ -38,7 +38,7 @@ pub use spe::{spe_pmu_path, PerfSpeSamplingDriver};
 
 use super::{
     CoScheduled, CoreId, CounterEntry, CounterResult, CounterValue, CountingDriver,
-    MeasurementQuality, SamplingDriver, Sink,
+    MeasurementQuality, SampleCadence, SamplingDriver, Sink,
 };
 
 /// Counting driver is used for simple collection of system's performance counters values. On Linux,
@@ -70,8 +70,9 @@ pub struct PerfSamplingDriver {
     enable_on_start: bool,
     sample_regs_user: u64,
     branch_mode: Option<BranchMode>,
-    /// The per-group frequency in use and the one the caller asked for.
-    sample_rate: (u64, u64),
+    /// The per-group frequency in use and the one the caller asked for, when
+    /// frequency sampling was requested.
+    sample_rate: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -105,10 +106,11 @@ impl PerfCountingDriver {
         co_scheduled: &[CoScheduled],
         pid: Option<i32>,
         enable_on_exec: bool,
+        start_disabled: bool,
         pinned: bool,
     ) -> Result<Self, Error> {
         if !co_scheduled.is_empty() {
-            return Self::new_grouped(&counters, co_scheduled, pid, enable_on_exec);
+            return Self::new_grouped(&counters, co_scheduled, pid, enable_on_exec, start_disabled);
         }
 
         // On a heterogeneous (big.LITTLE) host we open every hardware counter on
@@ -118,7 +120,7 @@ impl PerfCountingDriver {
         let core_pmus = crate::cpu_family::host_core_pmus();
         if core_pmus.len() > 1 {
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-            return Self::new_per_core(counters, pid, enable_on_exec, &core_pmus);
+            return Self::new_per_core(counters, pid, enable_on_exec, start_disabled, &core_pmus);
         }
 
         let mut attrs = get_native_counters(&counters, true)?;
@@ -136,7 +138,7 @@ impl PerfCountingDriver {
 
         Ok(PerfCountingDriver {
             native_handles,
-            enable_on_start: !enable_on_exec,
+            enable_on_start: !enable_on_exec && !start_disabled,
             grouped: false,
         })
     }
@@ -148,6 +150,7 @@ impl PerfCountingDriver {
         co_scheduled: &[CoScheduled],
         pid: Option<i32>,
         enable_on_exec: bool,
+        start_disabled: bool,
     ) -> Result<Self, Error> {
         let reserved = binding::reserved_hardware_counters();
         let pmus = sampling_pmus(true);
@@ -228,7 +231,7 @@ impl PerfCountingDriver {
 
         Ok(PerfCountingDriver {
             native_handles,
-            enable_on_start: !enable_on_exec,
+            enable_on_start: !enable_on_exec && !start_disabled,
             grouped: true,
         })
     }
@@ -241,6 +244,7 @@ impl PerfCountingDriver {
         counters: Vec<Counter>,
         pid: Option<i32>,
         enable_on_exec: bool,
+        start_disabled: bool,
         core_pmus: &[crate::cpu_family::CorePmu],
     ) -> Result<Self, Error> {
         let apply_flags = |attr: &mut perf_event_attr| {
@@ -318,7 +322,7 @@ impl PerfCountingDriver {
 
         Ok(PerfCountingDriver {
             native_handles,
-            enable_on_start: !enable_on_exec,
+            enable_on_start: !enable_on_exec && !start_disabled,
             grouped: false,
         })
     }
@@ -343,6 +347,10 @@ impl CountingDriver for PerfCountingDriver {
         if !self.enable_on_start {
             return Ok(());
         }
+        self.enable()
+    }
+
+    fn enable(&mut self) -> Result<(), Error> {
         if self.grouped {
             for handle in self.native_handles.iter().filter(|h| h.leader) {
                 let res_enable =
@@ -362,6 +370,10 @@ impl CountingDriver for PerfCountingDriver {
         }
 
         Ok(())
+    }
+
+    fn disable(&mut self) -> Result<(), Error> {
+        self.stop()
     }
 
     fn stop(&mut self) -> Result<(), Error> {
@@ -598,22 +610,38 @@ impl SamplingDriver for PerfSamplingDriver {
     }
 
     fn sample_rate(&self) -> Option<(u64, u64)> {
-        Some(self.sample_rate)
+        self.sample_rate
     }
 
     fn lost_samples(&self) -> u64 {
         self.lost_samples.load(Ordering::Relaxed)
     }
 
+    fn enable(&mut self) -> Result<(), Error> {
+        for handle in self.native_handles.iter().filter(|handle| handle.leader) {
+            let result =
+                unsafe { sys::ioctls::ENABLE(handle.fd, sys::bindings::PERF_IOC_FLAG_GROUP) };
+            if result < 0 {
+                return Err(Error::perf_ioctl("ENABLE group", &handle.kind));
+            }
+        }
+        Ok(())
+    }
+
+    fn disable(&mut self) -> Result<(), Error> {
+        for handle in self.native_handles.iter().filter(|handle| handle.leader) {
+            let result =
+                unsafe { sys::ioctls::DISABLE(handle.fd, sys::bindings::PERF_IOC_FLAG_GROUP) };
+            if result < 0 {
+                return Err(Error::perf_ioctl("DISABLE group", &handle.kind));
+            }
+        }
+        Ok(())
+    }
+
     fn start(&mut self, callback: Arc<dyn Sink>) -> Result<(), Error> {
         if self.enable_on_start {
-            for handle in self.native_handles.iter().filter(|handle| handle.leader) {
-                let result =
-                    unsafe { sys::ioctls::ENABLE(handle.fd, sys::bindings::PERF_IOC_FLAG_GROUP) };
-                if result < 0 {
-                    return Err(Error::perf_ioctl("ENABLE group", &handle.kind));
-                }
-            }
+            self.enable()?;
         }
         self.running.store(true, Ordering::SeqCst);
 
@@ -637,6 +665,7 @@ impl SamplingDriver for PerfSamplingDriver {
             // identity; including it here would restart the baseline after
             // every migration and over-count the first sample on the new CPU.
             let mut last_samples_map = HashMap::<(usize, u32, u32, u64), LastSample>::new();
+            let mut known_maps = HashMap::<u32, Vec<ProcAddr>>::new();
 
             loop {
                 for (idx, &mmap) in mmaps.iter().enumerate() {
@@ -715,13 +744,36 @@ impl SamplingDriver for PerfSamplingDriver {
                                 offset,
                                 filename,
                             } => {
-                                callback.record(Record::ProcAddr(ProcAddr {
-                                    pid,
-                                    addr: start,
-                                    len,
-                                    pgoff: offset,
-                                    filename,
-                                }));
+                                if !filename.is_empty() && !filename.starts_with('[') {
+                                    let entry = ProcAddr {
+                                        pid,
+                                        addr: start,
+                                        len,
+                                        pgoff: offset,
+                                        filename,
+                                    };
+                                    known_maps.entry(pid).or_default().push(entry.clone());
+                                    callback.record(Record::ProcAddr(entry));
+                                }
+                            }
+                            mmap::MmapRecord::Fork { pid, ppid } if pid != ppid => {
+                                // A forked child inherits its parent's address space
+                                // without emitting new MMAP2 records unless it calls exec.
+                                // Clone known parent mappings immediately, falling back to
+                                // procfs so short-lived children are never unmapped.
+                                let inherited: Vec<ProcAddr> = known_maps
+                                    .get(&ppid)
+                                    .map(|maps| {
+                                        maps.iter().map(|m| ProcAddr { pid, ..m.clone() }).collect()
+                                    })
+                                    .filter(|maps: &Vec<ProcAddr>| !maps.is_empty())
+                                    .unwrap_or_else(|| crate::platform::process_modules(pid));
+                                if !inherited.is_empty() {
+                                    for entry in &inherited {
+                                        callback.record(Record::ProcAddr(entry.clone()));
+                                    }
+                                    known_maps.entry(pid).or_default().extend(inherited);
+                                }
                             }
                             mmap::MmapRecord::Lost { count } => {
                                 lost_samples.fetch_add(count, Ordering::Relaxed);
@@ -978,8 +1030,8 @@ pub fn inherited_sample_read_supported() -> bool {
 /// What each sample of a group captures, independent of the counters in it.
 #[derive(Clone, Copy)]
 pub struct SampleOptions {
-    /// Target interrupt frequency in hertz.
-    pub sample_freq: u64,
+    /// Target interrupt frequency in hertz or fixed event period.
+    pub cadence: SampleCadence,
     /// User call-stack collection strategy.
     pub unwind_mode: UnwindMode,
     /// User stack bytes captured for DWARF unwinding.
@@ -998,7 +1050,7 @@ fn apply_sampling_flags(
     branch_mode: Option<BranchMode>,
 ) {
     let SampleOptions {
-        sample_freq,
+        cadence,
         unwind_mode,
         stack_dump_size,
         precise_ip,
@@ -1020,8 +1072,16 @@ fn apply_sampling_flags(
         attr.set_precise_ip(2);
     }
 
-    attr.sample_freq = sample_freq;
-    attr.set_freq(1);
+    match cadence {
+        SampleCadence::Frequency(sample_freq) => {
+            attr.sample_freq = sample_freq;
+            attr.set_freq(1);
+        }
+        SampleCadence::Period(sample_period) => {
+            attr.sample_period = sample_period;
+            attr.set_freq(0);
+        }
+    }
 
     let mut sample_type = (PERF_SAMPLE_IP
         | PERF_SAMPLE_TID
@@ -1048,6 +1108,8 @@ fn apply_sampling_flags(
     attr.sample_type = sample_type;
 
     attr.set_mmap(1);
+    attr.set_mmap2(1);
+    attr.set_task(1);
 }
 
 impl PerfSamplingDriver {
@@ -1059,9 +1121,9 @@ impl PerfSamplingDriver {
         options: &SampleOptions,
         pid: Option<i32>,
         enable_on_exec: bool,
+        start_disabled: bool,
         prefer_raw_events: bool,
     ) -> Result<PerfSamplingDriver, Error> {
-        let requested = options.sample_freq;
         let reserved = binding::reserved_hardware_counters();
         let pmus = sampling_pmus(prefer_raw_events);
         let mut plans = Vec::with_capacity(pmus.len());
@@ -1099,13 +1161,22 @@ impl PerfSamplingDriver {
 
         // Every group opens its own sampling leader on each CPU, so the rate
         // each one may ask for depends on how many the widest plan has.
-        let sample_freq = plan::group_sample_freq(
-            options.sample_freq,
-            plans.iter().map(Vec::len).max().unwrap_or(1),
-            binding::host_max_sample_rate(),
-        );
+        let (cadence, sample_rate) = match options.cadence {
+            SampleCadence::Frequency(requested) => {
+                let effective = plan::group_sample_freq(
+                    requested,
+                    plans.iter().map(Vec::len).max().unwrap_or(1),
+                    binding::host_max_sample_rate(),
+                );
+                (
+                    SampleCadence::Frequency(effective),
+                    Some((effective, requested)),
+                )
+            }
+            SampleCadence::Period(period) => (SampleCadence::Period(period), None),
+        };
         let options = &SampleOptions {
-            sample_freq,
+            cadence,
             ..*options
         };
 
@@ -1158,8 +1229,8 @@ impl PerfSamplingDriver {
             native_handles,
             dwarf_mask_for_mode(options.unwind_mode),
             options.branch_mode,
-            !enable_on_exec,
-            (sample_freq, requested),
+            !enable_on_exec && !start_disabled,
+            sample_rate,
         )
     }
 
@@ -1169,7 +1240,7 @@ impl PerfSamplingDriver {
         sample_regs_user: u64,
         branch_mode: Option<BranchMode>,
         enable_on_start: bool,
-        sample_rate: (u64, u64),
+        sample_rate: Option<(u64, u64)>,
     ) -> Result<PerfSamplingDriver, Error> {
         // Only hardware events carry a branch stack. When the counter fallback
         // left a software event owning the ring, its records have no branch

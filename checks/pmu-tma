@@ -43,11 +43,28 @@ assert_sql "${dir}" "
   FROM tma_summary"
 assert_sql "${dir}" "
   SELECT COUNT(*) > 0 AS has_tma_rows,
+         COUNT(*) FILTER (WHERE outer_func_name IS NULL OR leaf_func_name IS NULL) = 0
+           AS has_outer_and_leaf,
          COUNT(*) FILTER (WHERE attribution_quality NOT IN ('precise', 'window_smeared')) = 0
            AS valid_attribution_quality,
-         COUNT(*) FILTER (WHERE min_group_samples < 30 AND l1_sum IS NOT NULL) = 0
+         COUNT(*) FILTER (WHERE num_samples < 30 AND l1_sum IS NOT NULL) = 0
            AS low_sample_l1_is_null
   FROM tma"
+if [[ -f "${dir}/mem_samples.parquet" ]]; then
+    assert_sql "${dir}" "
+      SELECT COUNT(*) FILTER (WHERE latency_cycles = 0) = 0 AS zero_latency_is_null
+      FROM mem_samples"
+    assert_sql "${dir}" "
+      SELECT COUNT(*) >= 0 AS has_summary,
+             COUNT(*) FILTER (WHERE measured_latency_count > 0 AND (p50_latency_cycles IS NULL OR p95_latency_cycles IS NULL)) = 0
+               AS summary_has_percentiles
+      FROM mem_samples_summary"
+    assert_sql "${dir}" "
+      SELECT COUNT(*) FILTER (WHERE avg_latency_cycles IS NOT NULL AND (p50_latency_cycles IS NULL OR p95_latency_cycles IS NULL)) = 0
+               AS alloc_site_has_percentiles
+      FROM alloc_site_memory"
+    note "mem_samples emits NULL for unmeasured latency and p50/p95 summaries"
+fi
 assert_sql "${dir}" "
   SELECT COUNT(*) = 1                          AS single_validity_row,
          MAX(retained_samples) > 0             AS has_retained,
