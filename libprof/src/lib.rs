@@ -45,7 +45,9 @@ pub use features::{resolve, Feature, Mechanism, Resolution, Satisfied};
 pub use host_telemetry::{
     ClusterClocks, DeviceClocks, HostTelemetry, HostTelemetrySample, ThermalZone,
 };
-pub use platform::{current_thread_id, process_alive, process_modules, process_tree, ProcessStat};
+pub use platform::{
+    current_thread_id, process_alive, process_modules, process_tree, InterruptGuard, ProcessStat,
+};
 pub use platform_memory::{
     bandwidth_counters_present, MemoryControllerMonitor, MemoryControllerSample,
 };
@@ -64,7 +66,7 @@ pub use source::{
     PmuSamplingSource, PreciseMemorySource, ProcfsSource, SessionContext, Source, SourceDecl,
 };
 pub use topdown::{is_topdown_event, sysfs_alias, GROUP_LEADER};
-pub use unwind::{Frames, PostHocUnwinder, StackSample};
+pub use unwind::{Frames, PostHocUnwinder, ResolvedStack, StackSample, StackSource};
 
 /// Default sampling frequency used by [`SamplingDriverBuilder`].
 pub const DEFAULT_SAMPLE_FREQUENCY_HZ: u64 = 1_000;

@@ -50,6 +50,7 @@ pub fn direct(
         handles.push(NativeCounterHandle {
             kind: cntr.clone(),
             core: None,
+            group: None,
             id,
             fd: new_fd,
             leader: false,
@@ -60,11 +61,12 @@ pub fn direct(
     Ok(handles)
 }
 
-/// Open one planned sampling group for a task on one CPU. The first event
-/// leads; `sampled` indexes the one that owns the ring.
+/// Open one planned perf event group for a task on one CPU (or `-1` for any
+/// CPU when counting). The first event leads; `sampled` indexes the one that
+/// owns the ring buffer when sampling.
 pub fn open_group(
     events: &mut [(Counter, perf_event_attr)],
-    sampled: usize,
+    sampled: Option<usize>,
     pid: i32,
     cpu: i32,
 ) -> Result<Vec<NativeCounterHandle>, Error> {
@@ -72,7 +74,7 @@ pub fn open_group(
     for (index, (counter, attr)) in events.iter_mut().enumerate() {
         let leader_fd = handles.first().map_or(-1, |leader| leader.fd);
         let fd = unsafe { sys::perf_event_open(attr, pid, cpu, leader_fd, 0) };
-        match get_native_handle(fd, counter.clone(), index == 0, index == sampled, cpu) {
+        match get_native_handle(fd, counter.clone(), index == 0, sampled == Some(index), cpu) {
             Ok(handle) => handles.push(handle),
             Err(error) => {
                 close_handles(&handles);
@@ -106,6 +108,7 @@ fn get_native_handle(
     Ok(NativeCounterHandle {
         kind: cntr,
         core: None,
+        group: None,
         id,
         fd,
         leader,

@@ -16,6 +16,43 @@ use crate::sink::ProcAddr;
 /// Frames of one resolved call stack, innermost first.
 pub type Frames = SmallVec<[u64; 32]>;
 
+/// Which unwind mechanism produced a sample's resolved call stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackSource {
+    /// Post-hoc DWARF unwind of the captured user stack dump.
+    Dwarf,
+    /// Hardware branch records (Intel LBR / AMD LbrV2 / BRS).
+    Lbr,
+    /// Kernel frame-pointer callchain.
+    FramePointer,
+    /// Only the sampled instruction pointer was available.
+    IpOnly,
+}
+
+impl StackSource {
+    /// Stable lowercase identifier written to recording tables.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StackSource::Dwarf => "dwarf",
+            StackSource::Lbr => "lbr",
+            StackSource::FramePointer => "fp",
+            StackSource::IpOnly => "ip_only",
+        }
+    }
+}
+
+/// Resolved call stack together with its unwind provenance and truncation flag.
+#[derive(Debug, Clone)]
+pub struct ResolvedStack {
+    /// Call stack frames, innermost first.
+    pub frames: Frames,
+    /// Which unwind mechanism produced `frames`.
+    pub source: StackSource,
+    /// Whether unwinding hit the stack dump boundary or depth cap instead of
+    /// terminating cleanly at a root frame.
+    pub truncated: bool,
+}
+
 /// One sample's raw stack capture, as the driver recorded it.
 pub struct StackSample<'a> {
     /// Process the sample came from; unwind tables are per-process.
@@ -36,7 +73,7 @@ pub struct StackSample<'a> {
 /// Per-process module tables and caches, used after recording has completed.
 pub struct PostHocUnwinder {
     dwarf: dwarf::Unwinder,
-    last_stack: Option<(u64, Frames)>,
+    last_stack: Option<(u64, ResolvedStack)>,
 }
 
 impl PostHocUnwinder {
@@ -54,26 +91,62 @@ impl PostHocUnwinder {
     /// Samples without their own register capture inherit the stack of the
     /// group they were captured with.
     pub fn resolve(&mut self, sample: &StackSample<'_>) -> Frames {
-        let mut frames = Frames::from_slice(sample.callchain);
+        self.resolve_detailed(sample).frames
+    }
+
+    /// Resolve the deepest stack available together with its unwind provenance
+    /// (`dwarf`, `fp`, `ip_only`) and whether unwinding truncated early.
+    pub fn resolve_detailed(&mut self, sample: &StackSample<'_>) -> ResolvedStack {
+        let mut fp_frames = Frames::from_slice(sample.callchain);
         if sample.regs_mask != 0 {
             let unwound = self
                 .dwarf
                 .unwind(sample)
-                .filter(|stack| stack.len() > frames.len());
-            match unwound {
-                Some(stack) => frames = stack.into_iter().collect(),
-                None if frames.is_empty() => {
-                    frames.extend(dwarf::instruction_pointer(sample));
+                .filter(|(stack, _)| stack.len() > fp_frames.len());
+            let resolved = match unwound {
+                Some((stack, truncated)) => ResolvedStack {
+                    frames: stack.into_iter().collect(),
+                    source: StackSource::Dwarf,
+                    truncated,
+                },
+                None if fp_frames.len() > 1 => ResolvedStack {
+                    // Linux's default perf_event_max_stack is 127 frames.
+                    truncated: fp_frames.len() >= 127,
+                    frames: fp_frames,
+                    source: StackSource::FramePointer,
+                },
+                None => {
+                    if fp_frames.is_empty() {
+                        fp_frames.extend(dwarf::instruction_pointer(sample));
+                    }
+                    ResolvedStack {
+                        frames: fp_frames,
+                        source: StackSource::IpOnly,
+                        truncated: true,
+                    }
                 }
-                None => {}
-            }
-            self.last_stack = Some((sample.group_id, frames.clone()));
-        } else if let Some((group_id, stack)) = &self.last_stack {
+            };
+            self.last_stack = Some((sample.group_id, resolved.clone()));
+            return resolved;
+        }
+        if let Some((group_id, stack)) = &self.last_stack {
             if *group_id == sample.group_id {
-                frames.clone_from(stack);
+                return stack.clone();
             }
         }
-        frames
+        if fp_frames.len() > 1 {
+            ResolvedStack {
+                truncated: fp_frames.len() >= 127,
+                frames: fp_frames,
+                source: StackSource::FramePointer,
+            }
+        } else {
+            ResolvedStack {
+                frames: fp_frames,
+                source: StackSource::IpOnly,
+                truncated: true,
+            }
+        }
     }
 }
 
@@ -185,7 +258,7 @@ mod dwarf {
             }
         }
 
-        pub(super) fn unwind(&mut self, sample: &StackSample<'_>) -> Option<Vec<u64>> {
+        pub(super) fn unwind(&mut self, sample: &StackSample<'_>) -> Option<(Vec<u64>, bool)> {
             if sample.user_stack.is_empty() {
                 return None;
             }
@@ -195,25 +268,34 @@ mod dwarf {
             let unwinder = self.unwinders.get(&sample.pid)?;
             let cache = self.caches.entry(sample.pid).or_default();
             let stack = sample.user_stack;
+            let mut hit_dump_ceiling = false;
             let mut read_stack = |address: u64| -> Result<u64, ()> {
                 let offset = address.checked_sub(stack_pointer).ok_or(())? as usize;
-                let bytes: [u8; 8] = stack
-                    .get(offset..offset.checked_add(8).ok_or(())?)
-                    .ok_or(())?
-                    .try_into()
-                    .map_err(|_| ())?;
+                let Some(end) = offset.checked_add(8) else {
+                    hit_dump_ceiling = true;
+                    return Err(());
+                };
+                let Some(slice) = stack.get(offset..end) else {
+                    hit_dump_ceiling = true;
+                    return Err(());
+                };
+                let bytes: [u8; 8] = slice.try_into().map_err(|_| ())?;
                 Ok(u64::from_ne_bytes(bytes))
             };
             let mut iter = unwinder.iter_frames(pc, initial_regs, cache, &mut read_stack);
             let mut frames = Vec::new();
+            let mut hit_depth_cap = false;
             while frames.len() < 512 {
                 match iter.next() {
                     Ok(Some(frame)) => frames.push(frame.address()),
                     Ok(None) | Err(_) => break,
                 }
             }
+            if frames.len() >= 512 {
+                hit_depth_cap = true;
+            }
             // A lone PC did not actually unwind; retain the kernel callchain.
-            (frames.len() > 1).then_some(frames)
+            (frames.len() > 1).then_some((frames, hit_dump_ceiling || hit_depth_cap))
         }
     }
 
@@ -271,7 +353,7 @@ mod dwarf {
             Unwinder
         }
 
-        pub(super) fn unwind(&mut self, _sample: &StackSample<'_>) -> Option<Vec<u64>> {
+        pub(super) fn unwind(&mut self, _sample: &StackSample<'_>) -> Option<(Vec<u64>, bool)> {
             None
         }
     }

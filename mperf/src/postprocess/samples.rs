@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use kdam::BarExt;
+use libprof::{ResolvedStack, StackSource};
 use mperf_data::{CpuClockSource, RecordInfo, ScenarioInfo};
 use smallvec::SmallVec;
 use store::arrow::array::{Array, BinaryArray, Int64Array, ListArray, UInt32Array, UInt64Array};
@@ -111,6 +112,21 @@ fn list_values(list: &ListArray, index: usize) -> Result<Vec<u64>> {
     Ok(values.values().to_vec())
 }
 
+/// Summary of sample-level capture and unwind quality produced during
+/// post-processing, materialized into `recording_validity`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SampleStats {
+    pub total_groups: u64,
+    pub retained_groups: u64,
+    pub dropped_unmapped_pid_groups: u64,
+    pub unknown_leaf_groups: u64,
+    pub truncated_stack_groups: u64,
+    pub dwarf_groups: u64,
+    pub lbr_groups: u64,
+    pub fp_groups: u64,
+    pub ip_only_groups: u64,
+}
+
 #[derive(Clone)]
 struct CounterLead {
     group_id: u64,
@@ -121,6 +137,9 @@ struct CounterLead {
     time_running: u64,
     timestamp: i64,
     frames: Frames,
+    stack_source: StackSource,
+    stack_truncated: bool,
+    leaf_unknown: bool,
 }
 
 #[derive(Clone)]
@@ -146,6 +165,8 @@ struct PmuCounters {
     timestamp: Vec<i64>,
     ip: Vec<u64>,
     call_stack: Vec<String>,
+    stack_source: Vec<String>,
+    stack_truncated: Vec<bool>,
     events: Vec<Vec<Option<i64>>>,
 }
 
@@ -162,6 +183,8 @@ impl PmuCounters {
             timestamp: Vec::new(),
             ip: Vec::new(),
             call_stack: Vec::new(),
+            stack_source: Vec::new(),
+            stack_truncated: Vec::new(),
             events: vec![Vec::new(); event_count],
         }
     }
@@ -172,15 +195,15 @@ impl PmuCounters {
         counters: &HashMap<String, i64>,
         event_columns: &[String],
         missing_is_null: bool,
-    ) {
+    ) -> bool {
         if lead.frames.is_empty() || !counters.values().any(|value| *value != 0) {
-            return;
+            return false;
         }
         if !event_columns
             .iter()
             .any(|column| counters.contains_key(column))
         {
-            return;
+            return false;
         }
 
         let confidence = if lead.time_enabled > 0 {
@@ -199,6 +222,9 @@ impl PmuCounters {
         self.timestamp.push(lead.timestamp);
         self.ip.push(lead.frames.first().copied().unwrap_or(0));
         self.call_stack.push(serialized_call_stack(&lead.frames));
+        self.stack_source
+            .push(lead.stack_source.as_str().to_owned());
+        self.stack_truncated.push(lead.stack_truncated);
         for (column, values) in event_columns.iter().zip(self.events.iter_mut()) {
             values.push(
                 counters
@@ -207,6 +233,7 @@ impl PmuCounters {
                     .or_else(|| (!missing_is_null).then_some(0)),
             );
         }
+        true
     }
 
     fn finish(self, event_columns: &[String]) -> Result<RecordBatch> {
@@ -221,6 +248,8 @@ impl PmuCounters {
         columns.i64("timestamp", self.timestamp);
         columns.u64("ip", self.ip);
         columns.text("call_stack", self.call_stack);
+        columns.text("stack_source", self.stack_source);
+        columns.bool("stack_truncated", self.stack_truncated);
         for (name, values) in event_columns.iter().zip(self.events) {
             columns.i64_opt(name, values);
         }
@@ -374,7 +403,7 @@ pub(crate) async fn process(
     record_info: &RecordInfo,
     res_dir: &Path,
     pb: &mut kdam::Bar,
-) -> Result<()> {
+) -> Result<SampleStats> {
     let info = &record_info.scenario_info;
     let events = match info {
         ScenarioInfo::Snapshot(s) => &s.counters,
@@ -432,6 +461,8 @@ pub(crate) async fn process(
     let mut group = HashMap::<String, i64>::new();
     let mut lead: Option<CounterLead> = None;
     let mut folded_stack = String::new();
+    let mut stats = SampleStats::default();
+    let mut last_seen_group_id: Option<u64> = None;
 
     let mut flamegraph_cycles = HashMap::<String, u64>::new();
     let mut flamegraph_instructions = HashMap::<String, u64>::new();
@@ -481,8 +512,11 @@ pub(crate) async fn process(
                     user_stack: raw.user_stack.value(index),
                 };
 
-                let frames = unwinder.resolve(&sample.stack());
-                let frames = merge_lbr_stack(frames, sample.lbr_callchain);
+                let resolved_stack = merge_lbr_resolved(
+                    unwinder.resolve_detailed(&sample.stack()),
+                    sample.lbr_callchain,
+                );
+                let frames = resolved_stack.frames;
                 let stack_id = stacks.intern(&frames);
                 samples.append(SampleRow {
                     timestamp: sample.timestamp,
@@ -501,7 +535,16 @@ pub(crate) async fn process(
                     samples_writer.write(&samples.to_batch()?)?;
                 }
 
+                let is_new_group = last_seen_group_id != Some(sample.group_id);
+                if is_new_group {
+                    last_seen_group_id = Some(sample.group_id);
+                    stats.total_groups += 1;
+                }
+
                 if !resolver.has_process(sample.pid) {
+                    if is_new_group {
+                        stats.dropped_unmapped_pid_groups += 1;
+                    }
                     continue;
                 }
 
@@ -511,7 +554,9 @@ pub(crate) async fn process(
                 {
                     if let Some(lead) = &lead {
                         observations.push(lead, &group, cpu_clock_source);
-                        counters.push(lead, &group, &event_columns, missing_is_null);
+                        if counters.push(lead, &group, &event_columns, missing_is_null) {
+                            record_retained_stats(&mut stats, lead);
+                        }
                         group.clear();
                     }
 
@@ -526,6 +571,20 @@ pub(crate) async fn process(
                         proc_map.push(*ip, resolved);
                     }
 
+                    let leaf_unknown = frames.first().is_none_or(|ip| {
+                        resolve_ip(&resolver, &mut resolved_ips, sample.pid, *ip).function
+                            == "[unknown]"
+                    });
+                    let reached_root = frames.last().is_some_and(|ip| {
+                        let func =
+                            &resolve_ip(&resolver, &mut resolved_ips, sample.pid, *ip).function;
+                        is_root_frame(func)
+                    });
+                    let stack_truncated = match resolved_stack.source {
+                        StackSource::Lbr | StackSource::IpOnly => !reached_root,
+                        StackSource::Dwarf | StackSource::FramePointer => resolved_stack.truncated,
+                    };
+
                     lead = Some(CounterLead {
                         group_id: sample.group_id,
                         process_id: sample.pid,
@@ -535,6 +594,9 @@ pub(crate) async fn process(
                         time_running: sample.time_running,
                         timestamp: sample.timestamp,
                         frames: frames.clone(),
+                        stack_source: resolved_stack.source,
+                        stack_truncated,
+                        leaf_unknown,
                     });
                 }
 
@@ -593,7 +655,9 @@ pub(crate) async fn process(
 
     if let Some(lead) = &lead {
         observations.push(lead, &group, cpu_clock_source);
-        counters.push(lead, &group, &event_columns, missing_is_null);
+        if counters.push(lead, &group, &event_columns, missing_is_null) {
+            record_retained_stats(&mut stats, lead);
+        }
     }
     pb.update_to(total_rows)?;
 
@@ -628,7 +692,42 @@ pub(crate) async fn process(
         .await?;
     }
 
-    Ok(())
+    Ok(stats)
+}
+
+fn record_retained_stats(stats: &mut SampleStats, lead: &CounterLead) {
+    stats.retained_groups += 1;
+    if lead.leaf_unknown {
+        stats.unknown_leaf_groups += 1;
+    }
+    if lead.stack_truncated {
+        stats.truncated_stack_groups += 1;
+    }
+    match lead.stack_source {
+        StackSource::Dwarf => stats.dwarf_groups += 1,
+        StackSource::Lbr => stats.lbr_groups += 1,
+        StackSource::FramePointer => stats.fp_groups += 1,
+        StackSource::IpOnly => stats.ip_only_groups += 1,
+    }
+}
+
+fn is_root_frame(func_name: &str) -> bool {
+    matches!(
+        func_name,
+        "_start"
+            | "__libc_start_main"
+            | "__libc_start_call_main"
+            | "start_thread"
+            | "clone"
+            | "clone3"
+            | "__clone"
+            | "__clone3"
+            | "main"
+            | "thread_start"
+            | "_pthread_start"
+            | "start"
+    ) || func_name.starts_with("__libc_start_main@")
+        || func_name.starts_with("start_thread@")
 }
 
 pub(crate) fn resolve_ip<'a>(
@@ -686,6 +785,22 @@ pub(crate) fn resolve_folded_stack(
         );
     }
     functions.join(";")
+}
+
+/// Pick the better of the unwound stack and the branch-record (LBR) stack,
+/// preserving unwind provenance.
+fn merge_lbr_resolved(resolved: ResolvedStack, lbr: &[u64]) -> ResolvedStack {
+    if lbr.len() <= resolved.frames.len() {
+        return resolved;
+    }
+    match resolved.frames.last() {
+        Some(outermost) if !lbr.iter().any(|site| is_call_site(*site, *outermost)) => resolved,
+        _ => ResolvedStack {
+            frames: Frames::from_slice(lbr),
+            source: StackSource::Lbr,
+            truncated: true,
+        },
+    }
 }
 
 /// Pick the better of the unwound stack and the branch-record (LBR) stack.

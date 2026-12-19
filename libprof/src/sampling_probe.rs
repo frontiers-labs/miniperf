@@ -90,7 +90,9 @@ pub fn probe_sampling_group(counters: &[Counter], millis: u64) -> Result<Samplin
     let sink = Arc::new(CountingSink(AtomicUsize::new(0)));
 
     driver.start(sink.clone())?;
-    process.cont();
+    process.cont().map_err(|error| {
+        Error::InvalidConfiguration(format!("sampling probe failed to exec workload: {error}"))
+    })?;
     std::thread::sleep(std::time::Duration::from_millis(millis));
     unsafe { libc::kill(process.pid(), libc::SIGKILL) };
     let _ = process.wait();

@@ -19,6 +19,7 @@ pub struct PmuSamplingSource {
     drivers: Vec<Box<dyn SamplingDriver>>,
     recorded: Vec<Counter>,
     sample_rate: Option<(u64, u64)>,
+    lost_samples: u64,
 }
 
 impl PmuSamplingSource {
@@ -32,6 +33,7 @@ impl PmuSamplingSource {
             drivers: Vec::new(),
             recorded: Vec::new(),
             sample_rate: None,
+            lost_samples: 0,
         }
     }
 
@@ -64,6 +66,12 @@ impl PmuSamplingSource {
     pub fn lowered_sample_rate(&self) -> Option<(u64, u64)> {
         self.sample_rate
             .filter(|(effective, requested)| effective < requested)
+    }
+
+    /// Number of sampling records reported lost by the kernel across all
+    /// drivers stopped by this source.
+    pub fn lost_samples(&self) -> u64 {
+        self.lost_samples
     }
 }
 
@@ -123,8 +131,11 @@ impl Source for PmuSamplingSource {
         let mut message = String::new();
         let mut status = "available";
         let mut quality = "exact";
+        self.lost_samples = 0;
         for driver in &mut self.drivers {
-            if let Err(error) = driver.stop() {
+            let stop_result = driver.stop();
+            self.lost_samples = self.lost_samples.saturating_add(driver.lost_samples());
+            if let Err(error) = stop_result {
                 status = "degraded";
                 quality = "lossy";
                 message = error.to_string();
@@ -207,7 +218,7 @@ impl Source for PreciseMemorySource {
         let mut driver = crate::mem_sampling_driver(
             context.root_pid() as i32,
             crate::DEFAULT_SAMPLE_FREQUENCY_HZ,
-            8 * 1024,
+            32 * 1024,
             lbr,
         )?;
         driver.start(context.sink.clone())?;

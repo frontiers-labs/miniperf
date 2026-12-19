@@ -45,6 +45,8 @@ use super::{
 /// counter multiplexing is supported.
 pub struct PerfCountingDriver {
     native_handles: Vec<NativeCounterHandle>,
+    enable_on_start: bool,
+    grouped: bool,
 }
 
 impl Drop for PerfCountingDriver {
@@ -78,6 +80,8 @@ struct NativeCounterHandle {
     /// The core cluster this handle counts on, on a heterogeneous system.
     /// `None` for software counters and on homogeneous systems.
     pub core: Option<CoreId>,
+    /// Co-scheduled perf event group index when opened as a counting group.
+    pub group: Option<usize>,
     pub id: u64,
     pub fd: i32,
     pub leader: bool,
@@ -96,7 +100,17 @@ unsafe impl Send for UnsafeMmap {}
 unsafe impl Sync for UnsafeMmap {}
 
 impl PerfCountingDriver {
-    pub fn new(counters: Vec<Counter>, pid: Option<i32>, pinned: bool) -> Result<Self, Error> {
+    pub fn new(
+        counters: Vec<Counter>,
+        co_scheduled: &[CoScheduled],
+        pid: Option<i32>,
+        enable_on_exec: bool,
+        pinned: bool,
+    ) -> Result<Self, Error> {
+        if !co_scheduled.is_empty() {
+            return Self::new_grouped(&counters, co_scheduled, pid, enable_on_exec);
+        }
+
         // On a heterogeneous (big.LITTLE) host we open every hardware counter on
         // each cluster's PMU so a migrating task is faithfully counted wherever
         // it runs. `host_core_pmus` returns more than one entry only in that
@@ -104,7 +118,7 @@ impl PerfCountingDriver {
         let core_pmus = crate::cpu_family::host_core_pmus();
         if core_pmus.len() > 1 {
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-            return Self::new_per_core(counters, pid, &core_pmus);
+            return Self::new_per_core(counters, pid, enable_on_exec, &core_pmus);
         }
 
         let mut attrs = get_native_counters(&counters, true)?;
@@ -115,14 +129,108 @@ impl PerfCountingDriver {
             attr.set_inherit(1);
             attr.set_exclusive(0);
             attr.sample_type = PERF_SAMPLE_IDENTIFIER as u64;
-            if pid.is_some() {
-                attr.set_enable_on_exec(1);
-            }
+            attr.set_enable_on_exec(enable_on_exec.into());
         }
 
         let native_handles = binding::direct(&counters, &mut attrs, pid, pinned)?;
 
-        Ok(PerfCountingDriver { native_handles })
+        Ok(PerfCountingDriver {
+            native_handles,
+            enable_on_start: !enable_on_exec,
+            grouped: false,
+        })
+    }
+
+    /// Open counters as planned co-scheduled perf event groups so each formula's
+    /// numerator and denominator share a single `time_running` domain.
+    fn new_grouped(
+        counters: &[Counter],
+        co_scheduled: &[CoScheduled],
+        pid: Option<i32>,
+        enable_on_exec: bool,
+    ) -> Result<Self, Error> {
+        let reserved = binding::reserved_hardware_counters();
+        let pmus = sampling_pmus(true);
+        let mut native_handles: Vec<NativeCounterHandle> = Vec::new();
+        let mut group_id: usize = 0;
+
+        for pmu in &pmus {
+            let available = counters
+                .iter()
+                .filter(|counter| pmu.attr(counter).is_some())
+                .cloned()
+                .collect::<Vec<_>>();
+            let formulas = co_scheduled
+                .iter()
+                .filter(|set| {
+                    set.cpus
+                        .as_deref()
+                        .is_none_or(|cpus| parse_cpu_list(cpus).iter().any(|cpu| pmu.covers(*cpu)))
+                })
+                .map(|set| set.counters.clone())
+                .collect::<Vec<_>>();
+            let groups =
+                plan::plan(pmu.family(), reserved, &available, &formulas).map_err(|wide| {
+                    Error::InvalidConfiguration(format!(
+                        "events {} must be counted in one group, but the {} PMU schedules only \
+                         {} events beyond cycles and instructions",
+                        wide.events.join(", "),
+                        pmu.family_id,
+                        wide.available
+                    ))
+                })?;
+
+            for group in &groups {
+                let mut events = Vec::with_capacity(group.events.len());
+                for (index, counter) in group.events.iter().enumerate() {
+                    let mut attr = pmu.attr(counter).ok_or_else(|| Error::UnsupportedCounter {
+                        counter: counter.name().to_owned(),
+                        family: pmu.family_id.to_owned(),
+                    })?;
+                    attr.set_exclude_kernel(1);
+                    attr.set_exclude_hv(1);
+                    attr.set_inherit(1);
+                    attr.set_exclusive(0);
+                    attr.set_pinned(0);
+                    attr.sample_type = PERF_SAMPLE_IDENTIFIER as u64;
+                    if index == 0 {
+                        attr.set_disabled(1);
+                        attr.set_enable_on_exec(enable_on_exec.into());
+                    } else {
+                        attr.set_disabled(0);
+                        attr.set_enable_on_exec(0);
+                    }
+                    events.push((counter.clone(), attr));
+                }
+
+                match binding::open_group(&mut events, None, pid.unwrap_or(0), -1) {
+                    Ok(mut handles) => {
+                        for handle in &mut handles {
+                            handle.core = pmu.core.clone();
+                            handle.group = Some(group_id);
+                        }
+                        native_handles.extend(handles);
+                        group_id += 1;
+                    }
+                    Err(error) => {
+                        binding::close_handles(&native_handles);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        if native_handles.is_empty() {
+            return Err(Error::InvalidConfiguration(
+                "no counters could be opened".to_owned(),
+            ));
+        }
+
+        Ok(PerfCountingDriver {
+            native_handles,
+            enable_on_start: !enable_on_exec,
+            grouped: true,
+        })
     }
 
     /// Open each PMU counter once per core cluster (faithful per-core counting).
@@ -132,6 +240,7 @@ impl PerfCountingDriver {
     fn new_per_core(
         counters: Vec<Counter>,
         pid: Option<i32>,
+        enable_on_exec: bool,
         core_pmus: &[crate::cpu_family::CorePmu],
     ) -> Result<Self, Error> {
         let apply_flags = |attr: &mut perf_event_attr| {
@@ -140,9 +249,7 @@ impl PerfCountingDriver {
             attr.set_inherit(1);
             attr.set_exclusive(0);
             attr.sample_type = PERF_SAMPLE_IDENTIFIER as u64;
-            if pid.is_some() {
-                attr.set_enable_on_exec(1);
-            }
+            attr.set_enable_on_exec(enable_on_exec.into());
         };
 
         let open = |counter: &Counter, attr: &mut perf_event_attr| -> Result<(i32, u64), Error> {
@@ -173,6 +280,7 @@ impl PerfCountingDriver {
                 native_handles.push(NativeCounterHandle {
                     kind: cntr.clone(),
                     core: None,
+                    group: None,
                     id,
                     fd,
                     leader: false,
@@ -193,6 +301,7 @@ impl PerfCountingDriver {
                 native_handles.push(NativeCounterHandle {
                     kind: cntr.clone(),
                     core: Some(core_id_of(pmu)),
+                    group: None,
                     id,
                     fd,
                     leader: false,
@@ -207,7 +316,11 @@ impl PerfCountingDriver {
             ));
         }
 
-        Ok(PerfCountingDriver { native_handles })
+        Ok(PerfCountingDriver {
+            native_handles,
+            enable_on_start: !enable_on_exec,
+            grouped: false,
+        })
     }
 }
 
@@ -227,11 +340,24 @@ fn core_id_of(pmu: &crate::cpu_family::CorePmu) -> CoreId {
 
 impl CountingDriver for PerfCountingDriver {
     fn start(&mut self) -> Result<(), Error> {
-        for handle in &self.native_handles {
-            let res_enable = unsafe { sys::ioctls::ENABLE(handle.fd, 0) };
+        if !self.enable_on_start {
+            return Ok(());
+        }
+        if self.grouped {
+            for handle in self.native_handles.iter().filter(|h| h.leader) {
+                let res_enable =
+                    unsafe { sys::ioctls::ENABLE(handle.fd, sys::bindings::PERF_IOC_FLAG_GROUP) };
+                if res_enable < 0 {
+                    return Err(Error::perf_ioctl("ENABLE group", &handle.kind));
+                }
+            }
+        } else {
+            for handle in &self.native_handles {
+                let res_enable = unsafe { sys::ioctls::ENABLE(handle.fd, 0) };
 
-            if res_enable < 0 {
-                return Err(Error::perf_ioctl("ENABLE", &handle.kind));
+                if res_enable < 0 {
+                    return Err(Error::perf_ioctl("ENABLE", &handle.kind));
+                }
             }
         }
 
@@ -239,11 +365,21 @@ impl CountingDriver for PerfCountingDriver {
     }
 
     fn stop(&mut self) -> Result<(), Error> {
-        for handle in &self.native_handles {
-            let res_enable = unsafe { sys::ioctls::DISABLE(handle.fd, 0) };
+        if self.grouped {
+            for handle in self.native_handles.iter().filter(|h| h.leader) {
+                let res_disable =
+                    unsafe { sys::ioctls::DISABLE(handle.fd, sys::bindings::PERF_IOC_FLAG_GROUP) };
+                if res_disable < 0 {
+                    return Err(Error::perf_ioctl("DISABLE group", &handle.kind));
+                }
+            }
+        } else {
+            for handle in &self.native_handles {
+                let res_disable = unsafe { sys::ioctls::DISABLE(handle.fd, 0) };
 
-            if res_enable < 0 {
-                return Err(Error::perf_ioctl("DISABLE", &handle.kind));
+                if res_disable < 0 {
+                    return Err(Error::perf_ioctl("DISABLE", &handle.kind));
+                }
             }
         }
 
@@ -251,13 +387,23 @@ impl CountingDriver for PerfCountingDriver {
     }
 
     fn reset(&mut self) -> Result<(), Error> {
-        // Per-core counters are opened as independent events (not a group), so
-        // reset each one individually rather than relying on the group flag.
-        for handle in &self.native_handles {
-            let res_enable = unsafe { sys::ioctls::RESET(handle.fd, 0) };
+        if self.grouped {
+            for handle in self.native_handles.iter().filter(|h| h.leader) {
+                let res_reset =
+                    unsafe { sys::ioctls::RESET(handle.fd, sys::bindings::PERF_IOC_FLAG_GROUP) };
+                if res_reset < 0 {
+                    return Err(Error::perf_ioctl("RESET group", &handle.kind));
+                }
+            }
+        } else {
+            // Per-core counters are opened as independent events (not a group), so
+            // reset each one individually rather than relying on the group flag.
+            for handle in &self.native_handles {
+                let res_reset = unsafe { sys::ioctls::RESET(handle.fd, 0) };
 
-            if res_enable < 0 {
-                return Err(Error::perf_ioctl("RESET", &handle.kind));
+                if res_reset < 0 {
+                    return Err(Error::perf_ioctl("RESET", &handle.kind));
+                }
             }
         }
 
@@ -265,10 +411,95 @@ impl CountingDriver for PerfCountingDriver {
     }
 
     fn counters(&mut self) -> Result<CounterResult, std::io::Error> {
-        let read_size = std::mem::size_of::<ReadFormat>() + (std::mem::size_of::<EventValue>());
-
-        let mut buffer = vec![0_u8; read_size];
+        let header_size = std::mem::size_of::<ReadFormat>();
+        let value_size = std::mem::size_of::<EventValue>();
         let mut entries = SmallVec::<[CounterEntry; 16]>::with_capacity(self.native_handles.len());
+
+        if self.grouped {
+            for leader in self.native_handles.iter().filter(|h| h.leader) {
+                let members: Vec<&NativeCounterHandle> = self
+                    .native_handles
+                    .iter()
+                    .filter(|h| h.group == leader.group)
+                    .collect();
+                let read_size = header_size + members.len() * value_size;
+                let mut buffer = vec![0_u8; read_size];
+                let result = unsafe {
+                    libc::read(
+                        leader.fd,
+                        buffer.as_mut_ptr() as *mut libc::c_void,
+                        read_size,
+                    )
+                };
+                if result == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let bytes_read = result as usize;
+                if bytes_read < header_size + value_size {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "short read from perf counter group fd",
+                    ));
+                }
+                let header =
+                    unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const ReadFormat) };
+                let values_range = pmu_data::perf_math::sample_values_range(
+                    bytes_read,
+                    header_size,
+                    header.nr,
+                    value_size,
+                );
+                if header.nr < 1 || values_range.is_none() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid perf counter group read_format payload",
+                    ));
+                }
+
+                let scaling_factor = if header.time_running > 0 {
+                    (header.time_enabled as f64) / (header.time_running as f64)
+                } else {
+                    1.0_f64
+                };
+
+                for idx in 0..(header.nr as usize) {
+                    let event_val = unsafe {
+                        std::ptr::read_unaligned(
+                            buffer.as_ptr().add(header_size + idx * value_size)
+                                as *const EventValue,
+                        )
+                    };
+                    let Some(member) = members.iter().find(|h| h.id == event_val.id) else {
+                        continue;
+                    };
+                    let reported_value = if member.core.is_some() {
+                        event_val.value
+                    } else if header.time_running > 0 {
+                        (event_val.value as f64 * scaling_factor) as u64
+                    } else {
+                        event_val.value
+                    };
+                    entries.push(CounterEntry {
+                        core: member.core.clone(),
+                        group: member.group,
+                        counter: member.kind.clone(),
+                        value: CounterValue {
+                            value: reported_value,
+                            scaling: scaling_factor,
+                            quality: if member.core.is_none() && scaling_factor > 1.0 {
+                                MeasurementQuality::Scaled
+                            } else {
+                                MeasurementQuality::Exact
+                            },
+                        },
+                    });
+                }
+            }
+            return Ok(CounterResult::from_entries(entries));
+        }
+
+        let read_size = header_size + value_size;
+        let mut buffer = vec![0_u8; read_size];
 
         for handle in self.native_handles.iter() {
             let result = unsafe {
@@ -283,8 +514,6 @@ impl CountingDriver for PerfCountingDriver {
                 return Err(std::io::Error::last_os_error());
             }
             let bytes_read = result as usize;
-            let header_size = std::mem::size_of::<ReadFormat>();
-            let value_size = std::mem::size_of::<EventValue>();
             if bytes_read < header_size + value_size {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -336,6 +565,7 @@ impl CountingDriver for PerfCountingDriver {
 
             entries.push(CounterEntry {
                 core: handle.core.clone(),
+                group: None,
                 counter: handle.kind.clone(),
                 value: CounterValue {
                     value: reported_value,
@@ -369,6 +599,10 @@ impl SamplingDriver for PerfSamplingDriver {
 
     fn sample_rate(&self) -> Option<(u64, u64)> {
         Some(self.sample_rate)
+    }
+
+    fn lost_samples(&self) -> u64 {
+        self.lost_samples.load(Ordering::Relaxed)
     }
 
     fn start(&mut self, callback: Arc<dyn Sink>) -> Result<(), Error> {
@@ -707,6 +941,8 @@ fn topdown_event_name(counter: &Counter) -> Option<&str> {
 /// the grouped read of the event that owns the ring.
 fn apply_grouped_counting_flags(attr: &mut perf_event_attr, enable_on_exec: bool) {
     attr.set_exclude_kernel(1);
+    attr.set_exclude_callchain_kernel(1);
+    attr.set_exclude_hv(1);
     attr.set_exclude_user(0);
     attr.set_exclusive(0);
     attr.set_inherit(inherited_sample_read_supported().into());
@@ -726,6 +962,7 @@ pub fn inherited_sample_read_supported() -> bool {
         attr.type_ = sys::bindings::PERF_TYPE_SOFTWARE;
         attr.config = sys::bindings::PERF_COUNT_SW_CPU_CLOCK as u64;
         attr.set_exclude_kernel(1);
+        attr.set_exclude_hv(1);
         attr.set_inherit(1);
         attr.sample_type = (PERF_SAMPLE_READ | PERF_SAMPLE_TID) as u64;
         attr.sample_period = 1_000_000;
@@ -768,6 +1005,8 @@ fn apply_sampling_flags(
         ..
     } = *options;
     attr.set_exclude_kernel(1);
+    attr.set_exclude_callchain_kernel(1);
+    attr.set_exclude_hv(1);
     attr.set_exclude_user(0);
     attr.set_exclusive(0);
     // Process profiles must include worker threads created after exec. Without
@@ -819,6 +1058,7 @@ impl PerfSamplingDriver {
         co_scheduled: &[CoScheduled],
         options: &SampleOptions,
         pid: Option<i32>,
+        enable_on_exec: bool,
         prefer_raw_events: bool,
     ) -> Result<PerfSamplingDriver, Error> {
         let requested = options.sample_freq;
@@ -880,7 +1120,9 @@ impl PerfSamplingDriver {
             };
             // Software-only groups always schedule.
             if hardware
-                && !group_schedules(cpu, |child| pmu.open(groups, options, Some(child), &[cpu]))?
+                && !group_schedules(cpu, |child| {
+                    pmu.open(groups, options, Some(child), true, &[cpu])
+                })?
             {
                 return Err(Error::SamplingGroupNeverScheduled {
                     groups: "probe".to_owned(),
@@ -898,7 +1140,7 @@ impl PerfSamplingDriver {
                 .into_iter()
                 .filter(|cpu| pmu.covers(*cpu))
                 .collect::<Vec<_>>();
-            match pmu.open(groups, options, pid, &cpus) {
+            match pmu.open(groups, options, pid, enable_on_exec, &cpus) {
                 Ok(handles) => native_handles.extend(handles),
                 Err(error) => {
                     binding::close_handles(&native_handles);
@@ -916,7 +1158,7 @@ impl PerfSamplingDriver {
             native_handles,
             dwarf_mask_for_mode(options.unwind_mode),
             options.branch_mode,
-            pid.is_none(),
+            !enable_on_exec,
             (sample_freq, requested),
         )
     }
@@ -1070,16 +1312,17 @@ impl SamplingPmu {
         groups: &[plan::Group],
         options: &SampleOptions,
         pid: Option<i32>,
+        enable_on_exec: bool,
         cpus: &[i32],
     ) -> Result<Vec<NativeCounterHandle>, Error> {
         let mut handles: Vec<NativeCounterHandle> = Vec::new();
         let mut open_all = || {
             for &cpu in cpus {
                 for group in groups {
-                    let mut events = self.group_attrs(group, options, pid.is_some())?;
+                    let mut events = self.group_attrs(group, options, enable_on_exec)?;
                     handles.extend(binding::open_group(
                         &mut events,
-                        group.sampled,
+                        Some(group.sampled),
                         pid.unwrap_or(0),
                         cpu,
                     )?);

@@ -843,7 +843,7 @@ impl RooflineBackend for QemuBackend {
             let process = Process::new(&accounting_command, &accounting_env)?;
             let mut progress =
                 progress_path.map(|path| DynamoRioProgress::start(path, baseline.instructions));
-            process.cont();
+            process.cont()?;
             let wait = process.wait();
             if let Some(progress) = progress.as_mut() {
                 progress.finish(wait.is_ok() && process.exit_code() == Some(0));

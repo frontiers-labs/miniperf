@@ -7,7 +7,8 @@
 # shellcheck source=checks/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 out="${CHECK_WORK}/doctor.txt"
-"${mperf}" doctor > "${out}" 2>&1
+doctor_rc=0
+"${mperf}" doctor > "${out}" 2>&1 || doctor_rc=$?
 grep -q "hardware counters" "${out}" || { cat "${out}" >&2; fail "no hardware counters row"; }
 
 if [[ "$(uname -s)" == Linux ]]; then
@@ -15,6 +16,17 @@ if [[ "$(uname -s)" == Linux ]]; then
     if pmu_oracle >/dev/null 2>&1; then
         grep -q "cpu-cycles opens" "${out}" \
             || { cat "${out}" >&2; fail "oracle says present, doctor says absent"; }
+        # Optional/privileged collectors (like bpftrace or root eBPF) must not
+        # fail `mperf doctor` when hardware counters and sampling work.
+        if ! grep -q "| blocker" "${out}"; then
+            [[ "${doctor_rc}" -eq 0 ]] \
+                || { cat "${out}" >&2; fail "doctor exited ${doctor_rc} despite no blockers"; }
+        fi
+        # Scenario-scoped doctor runs cleanly.
+        tma_out="${CHECK_WORK}/doctor-tma.txt"
+        "${mperf}" doctor -s tma > "${tma_out}" 2>&1 || true
+        grep -q "scenario: tma" "${tma_out}" \
+            || { cat "${tma_out}" >&2; fail "doctor -s tma missing scenario header"; }
         note "oracle present, doctor agrees"
     else
         grep -q "cannot be opened" "${out}" \

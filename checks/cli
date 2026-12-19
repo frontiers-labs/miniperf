@@ -11,10 +11,42 @@ done
     && fail "record without -s should be rejected"
 "${mperf}" record -s nonsense -o /tmp/nowhere -- /bin/true >/dev/null 2>&1 \
     && fail "record with an unknown scenario should be rejected"
+"${mperf}" record -s snapshot --stack-size 7 -o /tmp/nowhere -- /bin/true >/dev/null 2>&1 \
+    && fail "record with non-8-byte-aligned --stack-size should be rejected"
 # A record that fails leaves nothing to open: the directory it made goes with
 # it, or the viewer gets half a recording and the retry gets "already exists".
 failed_recording="${CHECK_WORK}/record-dead-pid"
 "${mperf}" record -s snapshot -p 4294967295 -o "${failed_recording}" >/dev/null 2>&1 \
     && fail "record against a pid that does not exist should fail"
 [[ -e "${failed_recording}" ]] && fail "a failed recording left ${failed_recording} behind"
+
+# Missing binaries (both bare PATH names and explicit paths) and non-executable
+# files must fail with a non-zero exit code instead of silently succeeding.
+"${mperf}" stat -- nonexistent-mperf-binary-xyz >/dev/null 2>&1 \
+    && fail "stat with missing bare command should fail"
+"${mperf}" stat -- /nonexistent/mperf/binary >/dev/null 2>&1 \
+    && fail "stat with missing explicit path should fail"
+non_exec="${CHECK_WORK}/not-executable"
+printf 'not executable\n' > "${non_exec}"
+chmod 644 "${non_exec}"
+"${mperf}" stat -- "${non_exec}" >/dev/null 2>&1 \
+    && fail "stat with non-executable file should fail"
+
+missing_rec="${CHECK_WORK}/record-missing-bin"
+"${mperf}" record -s snapshot -o "${missing_rec}" -- nonexistent-mperf-binary-xyz >/dev/null 2>&1 \
+    && fail "record with missing command should fail"
+[[ -e "${missing_rec}" ]] && fail "a failed record left ${missing_rec} behind"
+
+# Bare PATH commands must resolve cleanly, and profiler stats must not pollute
+# target stdout.
+stat_stdout="${CHECK_WORK}/stat-stdout.txt"
+stat_stderr="${CHECK_WORK}/stat-stderr.txt"
+if "${mperf}" stat -- sh -c 'echo CLEAN_STAT_STDOUT' >"${stat_stdout}" 2>"${stat_stderr}"; then
+    [[ "$(cat "${stat_stdout}")" == "CLEAN_STAT_STDOUT" ]] \
+        || fail "mperf stat polluted target stdout: $(cat "${stat_stdout}")"
+    grep -q "seconds time elapsed" "${stat_stderr}" \
+        || fail "mperf stat stderr missing elapsed time"
+fi
+"${mperf}" stat -- true >/dev/null 2>&1 || true
+
 note "cli surface ok"

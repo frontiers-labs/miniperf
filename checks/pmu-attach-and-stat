@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# End-to-end checks for PID attach sampling, SIGTERM handling, stdout isolation,
+# and co-scheduled `mperf stat --topdown`.
+# shellcheck source=checks/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+[[ "$(uname -s)" == Linux ]] || skip "not a Linux host"
+require_pmu
+
+# Spawn a live CPU-burning process for PID attach tests.
+/bin/sh -c 'while :; do :; done' &
+target_pid=$!
+cleanup() {
+    kill -9 "${target_pid}" 2>/dev/null || true
+    wait "${target_pid}" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+# 1. `mperf record -s snapshot -p <PID> --duration 1s` must capture > 0 samples
+# (attached running processes never call exec, so enable_on_exec must be false).
+attach_dir="${CHECK_WORK}/rec-attach"
+"${mperf}" record -s snapshot -p "${target_pid}" --duration 1s -o "${attach_dir}" \
+    >"${attach_dir}.out" 2>"${attach_dir}.err" \
+    || { cat "${attach_dir}.err" >&2; fail "record -s snapshot -p failed"; }
+[[ ! -s "${attach_dir}.out" ]] \
+    || fail "record -s snapshot -p wrote unexpected stdout: $(cat "${attach_dir}.out")"
+assert_sql "${attach_dir}" "
+  SELECT COUNT(*) > 0 AS has_samples,
+         SUM(pmu_cycles) > 0 AS has_cycles
+  FROM pmu_counters"
+note "snapshot -p <PID> --duration 1s captured samples"
+
+# 2. `mperf stat -p <PID>` interrupted with SIGTERM must stop counters and
+# render stats instead of exiting silently.
+stat_pid_out="${CHECK_WORK}/stat-pid.out"
+stat_pid_err="${CHECK_WORK}/stat-pid.err"
+"${mperf}" stat -p "${target_pid}" >"${stat_pid_out}" 2>"${stat_pid_err}" &
+stat_runner=$!
+sleep 0.4
+kill -TERM "${stat_runner}"
+wait "${stat_runner}" || fail "mperf stat -p exited non-zero after SIGTERM"
+grep -q "cycles:u" "${stat_pid_err}" \
+    || { cat "${stat_pid_err}" >&2; fail "stat -p output missing cycles:u"; }
+grep -q "seconds time elapsed" "${stat_pid_err}" \
+    || { cat "${stat_pid_err}" >&2; fail "stat -p output missing elapsed time"; }
+[[ ! -s "${stat_pid_out}" ]] \
+    || fail "stat -p wrote unexpected stdout: $(cat "${stat_pid_out}")"
+note "stat -p interrupted by SIGTERM printed counter stats"
+
+# 3. `mperf record` interrupted by SIGTERM stops cleanly and postprocesses.
+sig_dir="${CHECK_WORK}/rec-sigterm"
+"${mperf}" record -s snapshot -p "${target_pid}" --duration 10s -o "${sig_dir}" \
+    >"${sig_dir}.out" 2>"${sig_dir}.err" &
+rec_runner=$!
+sleep 0.6
+kill -TERM "${rec_runner}"
+wait "${rec_runner}" || { cat "${sig_dir}.err" >&2; fail "record interrupted by SIGTERM failed"; }
+assert_sql "${sig_dir}" "SELECT COUNT(*) > 0 AS has_samples FROM pmu_counters"
+note "record interrupted by SIGTERM stopped and postprocessed cleanly"
+
+cleanup
+trap - EXIT
+
+# 4. `mperf record` must not pollute target stdout.
+clean_dir="${CHECK_WORK}/rec-clean-stdout"
+rec_stdout="$("${mperf}" record -s snapshot -o "${clean_dir}" -- \
+    sh -c 'echo CLEAN_RECORD_STDOUT' 2>"${clean_dir}.err")" \
+    || { cat "${clean_dir}.err" >&2; fail "record clean stdout command failed"; }
+[[ "${rec_stdout}" == "CLEAN_RECORD_STDOUT" ]] \
+    || fail "record polluted target stdout: ${rec_stdout}"
+note "record left target stdout unpolluted"
+
+# 5. Co-scheduled `mperf stat --topdown` reports group scaling, L1 sum, and timing.
+topdown_err="${CHECK_WORK}/stat-topdown.err"
+if "${mperf}" stat --topdown -l 2 -- \
+    /bin/sh -c "i=0; while [ \$i -lt 300000 ]; do i=\$((i+1)); done" \
+    >/dev/null 2>"${topdown_err}"; then
+    grep -q "co-scheduled group" "${topdown_err}" \
+        || { cat "${topdown_err}" >&2; fail "stat --topdown missing co-scheduled group info"; }
+    grep -q "L1 sum:" "${topdown_err}" \
+        || { cat "${topdown_err}" >&2; fail "stat --topdown missing L1 sum"; }
+    grep -q "user-space :u" "${topdown_err}" \
+        || { cat "${topdown_err}" >&2; fail "stat --topdown missing :u scope label"; }
+    note "stat --topdown reported co-scheduled groups and L1 sum"
+else
+    # Hosts without TMA events may legitimately reject topdown counters.
+    grep -q -E "not supported|cannot open" "${topdown_err}" \
+        || { cat "${topdown_err}" >&2; fail "stat --topdown failed unexpectedly"; }
+    note "stat --topdown skipped (TMA counters unsupported on this host)"
+fi

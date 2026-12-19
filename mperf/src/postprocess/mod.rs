@@ -17,17 +17,40 @@ use mperf_data::{EventType, RecordInfo, Scenario};
 use store::query::quote_identifier;
 use store::{Columns, Session as Tables};
 
+/// Recording-level capture and analysis validity summary, materialized into
+/// `recording_validity.parquet` and surfaced after `mperf record`.
+#[derive(Debug, Clone, Default)]
+pub struct RecordingValidity {
+    pub total_samples: u64,
+    pub retained_samples: u64,
+    pub lost_samples: u64,
+    pub dropped_unmapped_pid_samples: u64,
+    pub precise_attribution: Option<bool>,
+    pub unknown_frame_pct: f64,
+    pub truncated_stack_pct: f64,
+    pub dwarf_stack_pct: f64,
+    pub lbr_stack_pct: f64,
+    pub fp_stack_pct: f64,
+    pub ip_only_stack_pct: f64,
+    pub l1_sum: Option<f64>,
+    pub l1_residual: Option<f64>,
+    pub l1_validity: Option<String>,
+    pub min_group_samples: Option<u64>,
+    pub warnings: Vec<String>,
+}
+
 /// Turn a recording into the derived tables every consumer reads: one Parquet
 /// file per table in the session directory.
-pub async fn perform_postprocessing(res_dir: &Path, pb: kdam::Bar) -> Result<()> {
+pub async fn perform_postprocessing(res_dir: &Path, pb: kdam::Bar) -> Result<RecordingValidity> {
     let mut pb = pb;
 
     let (info, tables) = store::open_recording(res_dir)?;
-    samples::process(&tables, &info, res_dir, &mut pb).await?;
+    let sample_stats = samples::process(&tables, &info, res_dir, &mut pb).await?;
     allocations::process(&tables)?;
     snapshot::write_host_telemetry(&tables, res_dir)?;
     snapshot::write_collectors(&tables, &info)?;
 
+    let mut tma_validity = None;
     match info.scenario {
         Scenario::Snapshot => {
             snapshot::process(&tables, &info, res_dir)?;
@@ -52,16 +75,141 @@ pub async fn perform_postprocessing(res_dir: &Path, pb: kdam::Bar) -> Result<()>
         Scenario::TMA => {
             mem_samples::process(&tables, res_dir)?;
             assembly::process(&tables, &mut pb)?;
-            tma::process(&tables, &info.scenario_info)?;
+            tma_validity = Some(tma::process(&tables, &info.scenario_info)?);
         }
     }
 
     write_capture_fidelity(&tables, &info)?;
     trace::write_custom_events(&tables)?;
     write_derived_metrics(&tables)?;
+    let validity = build_recording_validity(&info, &sample_stats, tma_validity.as_ref());
+    write_recording_validity(&tables, &validity)?;
     samples::remove_raw_segments(&tables, res_dir)?;
 
-    Ok(())
+    Ok(validity)
+}
+
+fn pct(part: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        (part as f64 / total as f64) * 100.0
+    }
+}
+
+fn build_recording_validity(
+    info: &RecordInfo,
+    stats: &samples::SampleStats,
+    tma: Option<&tma::TmaValidity>,
+) -> RecordingValidity {
+    let retained = stats.retained_groups;
+    let unknown_frame_pct = pct(stats.unknown_leaf_groups, retained);
+    let truncated_stack_pct = pct(stats.truncated_stack_groups, retained);
+    let dwarf_stack_pct = pct(stats.dwarf_groups, retained);
+    let lbr_stack_pct = pct(stats.lbr_groups, retained);
+    let fp_stack_pct = pct(stats.fp_groups, retained);
+    let ip_only_stack_pct = pct(stats.ip_only_groups, retained);
+
+    let mut warnings = Vec::new();
+    if retained == 0 {
+        warnings.push("zero PMU samples retained".to_owned());
+    }
+    if info.lost_samples > 0 {
+        warnings.push(format!(
+            "{} sample records lost in kernel perf ring",
+            info.lost_samples
+        ));
+    }
+    if stats.dropped_unmapped_pid_groups > 0 {
+        warnings.push(format!(
+            "{} sample groups dropped from unmapped PIDs",
+            stats.dropped_unmapped_pid_groups
+        ));
+    }
+    if retained > 0 && unknown_frame_pct > 20.0 {
+        warnings.push(format!(
+            "{unknown_frame_pct:.1}% of samples have unresolved [unknown] leaf frames"
+        ));
+    }
+    if retained > 0 && truncated_stack_pct > 20.0 {
+        warnings.push(format!(
+            "{truncated_stack_pct:.1}% of call stacks truncated before reaching root (try --stack-size 64k)"
+        ));
+    }
+    if let Some(tma) = tma {
+        if !tma.precise_attribution {
+            warnings.push(
+                "TMA per-function metrics use window-smeared attribution (precise_attribution=false); \
+                 functions with <30 samples in a metric's counter group are NULL"
+                    .to_owned(),
+            );
+        }
+        if let Some(min_samples) = tma.min_group_samples
+            && min_samples < 30
+        {
+            warnings.push(format!(
+                "lowest TMA counter group has only {min_samples} samples (<30); run longer for stable ratios"
+            ));
+        }
+        if tma.zeroed_l1_category {
+            warnings.push(format!(
+                "L1 top-down has a zero/missing category with residual {:+.1}%",
+                tma.l1_residual.unwrap_or(0.0) * 100.0
+            ));
+        } else if tma.l1_validity == "out_of_bounds" {
+            warnings.push(format!(
+                "L1 top-down sum is {:.1}% (expected 90%-110%, residual {:+.1}%)",
+                tma.l1_sum.unwrap_or(0.0) * 100.0,
+                tma.l1_residual.unwrap_or(0.0) * 100.0
+            ));
+        }
+    }
+
+    RecordingValidity {
+        total_samples: stats.total_groups,
+        retained_samples: retained,
+        lost_samples: info.lost_samples,
+        dropped_unmapped_pid_samples: stats.dropped_unmapped_pid_groups,
+        precise_attribution: tma.map(|t| t.precise_attribution),
+        unknown_frame_pct,
+        truncated_stack_pct,
+        dwarf_stack_pct,
+        lbr_stack_pct,
+        fp_stack_pct,
+        ip_only_stack_pct,
+        l1_sum: tma.and_then(|t| t.l1_sum),
+        l1_residual: tma.and_then(|t| t.l1_residual),
+        l1_validity: tma.map(|t| t.l1_validity.clone()),
+        min_group_samples: tma.and_then(|t| t.min_group_samples),
+        warnings,
+    }
+}
+
+fn write_recording_validity(tables: &Tables, validity: &RecordingValidity) -> Result<()> {
+    let mut columns = Columns::default();
+    columns.i64("total_samples", vec![validity.total_samples as i64]);
+    columns.i64("retained_samples", vec![validity.retained_samples as i64]);
+    columns.i64("lost_samples", vec![validity.lost_samples as i64]);
+    columns.i64(
+        "dropped_unmapped_pid_samples",
+        vec![validity.dropped_unmapped_pid_samples as i64],
+    );
+    columns.bool_opt("precise_attribution", vec![validity.precise_attribution]);
+    columns.f64("unknown_frame_pct", vec![validity.unknown_frame_pct]);
+    columns.f64("truncated_stack_pct", vec![validity.truncated_stack_pct]);
+    columns.f64("dwarf_stack_pct", vec![validity.dwarf_stack_pct]);
+    columns.f64("lbr_stack_pct", vec![validity.lbr_stack_pct]);
+    columns.f64("fp_stack_pct", vec![validity.fp_stack_pct]);
+    columns.f64("ip_only_stack_pct", vec![validity.ip_only_stack_pct]);
+    columns.f64_opt("l1_sum", vec![validity.l1_sum]);
+    columns.f64_opt("l1_residual", vec![validity.l1_residual]);
+    columns.text_opt("l1_validity", vec![validity.l1_validity.clone()]);
+    columns.i64_opt(
+        "min_group_samples",
+        vec![validity.min_group_samples.map(|v| v as i64)],
+    );
+    columns.text("warnings", vec![validity.warnings.join("; ")]);
+    tables.write("recording_validity", columns.finish()?)
 }
 
 /// The `pmu_counters` column a scenario counter is stored in.

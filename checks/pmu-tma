@@ -28,10 +28,41 @@ note "tma recording carries hardware counters"
 # A model with more events than the PMU has counters is sampled as several
 # counter groups, and a formula whose events ended up in different groups
 # evaluates to NULL instead of failing.
+# Verify hierarchical level/parent columns and that 'dominant' is strictly L1.
 assert_sql "${dir}" "
   SELECT COUNT(*) FILTER (WHERE value IS NOT NULL) > 0 AS has_topdown_values,
          COUNT(*) FILTER (WHERE metric LIKE '%.%') = 0
            OR COUNT(*) FILTER (WHERE metric LIKE '%.%' AND value IS NOT NULL) > 0
-           AS has_level_two_values
+           AS has_level_two_values,
+         COUNT(*) FILTER (WHERE level = 1 AND parent IS NOT NULL) = 0 AS l1_has_no_parent,
+         COUNT(*) FILTER (WHERE level > 1 AND parent IS NULL) = 0 AS children_have_parent,
+         COUNT(*) FILTER (WHERE verdict = 'dominant') = 1 AS single_dominant,
+         COUNT(*) FILTER (WHERE verdict = 'dominant' AND level <> 1) = 0 AS dominant_is_l1,
+         COUNT(*) FILTER (WHERE verdict = 'dominant_child' AND level <> 2) = 0 AS dominant_child_is_l2,
+         COUNT(*) FILTER (WHERE samples < 0) = 0 AS non_negative_samples
   FROM tma_summary"
-note "tma recording evaluates its topdown formulas"
+assert_sql "${dir}" "
+  SELECT COUNT(*) > 0 AS has_tma_rows,
+         COUNT(*) FILTER (WHERE attribution_quality NOT IN ('precise', 'window_smeared')) = 0
+           AS valid_attribution_quality,
+         COUNT(*) FILTER (WHERE min_group_samples < 30 AND l1_sum IS NOT NULL) = 0
+           AS low_sample_l1_is_null
+  FROM tma"
+assert_sql "${dir}" "
+  SELECT COUNT(*) = 1                          AS single_validity_row,
+         MAX(retained_samples) > 0             AS has_retained,
+         COUNT(precise_attribution) = 1        AS has_precise_flag,
+         COUNT(l1_sum) = 1                     AS has_l1_sum,
+         COUNT(l1_residual) = 1                AS has_l1_residual,
+         COUNT(l1_validity) = 1                AS has_l1_validity,
+         COUNT(min_group_samples) = 1          AS has_min_group_samples
+  FROM recording_validity"
+note "tma recording evaluates hierarchical topdown and validity tables"
+
+# Verify --duration is honored on TMA recordings as well.
+tma_dur_dir="${CHECK_WORK}/rec-tma-duration"
+"${mperf}" record -s tma --duration 400ms -o "${tma_dur_dir}" -- \
+    /bin/sh -c 'while :; do :; done' >/dev/null 2>&1 \
+    || fail "record -s tma --duration failed"
+assert_sql "${tma_dur_dir}" "SELECT COUNT(*) > 0 AS has_samples FROM pmu_counters"
+note "tma --duration stops cleanly with samples"

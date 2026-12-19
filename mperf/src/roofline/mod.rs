@@ -511,7 +511,7 @@ async fn profile_command(
     driver.start(tally.clone())?;
 
     let start_ns = monotonic_timestamp()?;
-    process.cont();
+    process.cont()?;
     process.wait()?;
     sampler_stop.store(true, Ordering::Relaxed);
     if let Some(thread) = rss_thread {

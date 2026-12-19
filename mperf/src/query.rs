@@ -368,6 +368,10 @@ fn known_formats(info: &RecordInfo) -> HashMap<String, ValueFormat> {
         ("ipc".to_owned(), ValueFormat::Float2),
         ("branch_mpki".to_owned(), ValueFormat::Float2),
         ("cache_mpki".to_owned(), ValueFormat::Float2),
+        ("l1_sum".to_owned(), ValueFormat::Percent2),
+        ("l1_residual".to_owned(), ValueFormat::Percent2),
+        ("unknown_frame_pct".to_owned(), ValueFormat::Float1),
+        ("truncated_stack_pct".to_owned(), ValueFormat::Float1),
     ]);
     if let ScenarioInfo::TMA(tma) = &info.scenario_info {
         if let Some(ui) = &tma.ui {
@@ -502,9 +506,10 @@ COMMON DATASETS
   pmu_counters           Processed PMU sample groups and recorded counters
   cpu_observations       Stack-independent logical-CPU activity observations
   derived_metrics        Recording-wide derived values and their formulas
-  tma                    TMA function-level metrics
-  tma_summary            TMA recording-wide values and dominant verdict
+  tma                    TMA function-level metrics, attribution_quality, and min_group_samples
+  tma_summary            TMA recording-wide hierarchy (level, parent, value, samples, verdict)
   tma_intervals          TMA values grouped into one-second intervals
+  recording_validity     Sample counts, lost/dropped counts, stack completeness, and TMA L1 validity
   roofline               Roofline loop throughput and arithmetic intensity
   assembly_address_stats Sample counts and counters by assembly address
   proc_map               Symbol and source information by instruction pointer
@@ -547,10 +552,16 @@ EXAMPLES
     'SELECT name, value, unit, expression
      FROM derived_metrics ORDER BY name'
 
-  # TMA verdict and timeline
+  # Recording validity and stack completeness
+  mperf query ./results \
+    'SELECT total_samples, retained_samples, lost_samples,
+            unknown_frame_pct, truncated_stack_pct, l1_sum, l1_validity, warnings
+     FROM recording_validity'
+
+  # TMA hierarchical verdict and timeline
   mperf query --format json ./results \
-    'SELECT metric, value, verdict
-     FROM tma_summary ORDER BY value DESC'
+    'SELECT level, parent, metric, value, samples, verdict
+     FROM tma_summary'
 
   mperf query ./results \
     "SELECT start_ns, metric, value FROM tma_intervals

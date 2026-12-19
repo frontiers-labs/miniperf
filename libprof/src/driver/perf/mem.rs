@@ -339,6 +339,7 @@ fn apply_memory_sampling_flags(
     attr.size = std::mem::size_of::<perf_event_attr>() as u32;
     attr.set_disabled(0);
     attr.set_exclude_kernel(1);
+    attr.set_exclude_callchain_kernel(1);
     attr.set_exclude_hv(1);
     attr.set_inherit(1);
     attr.set_use_clockid(1);

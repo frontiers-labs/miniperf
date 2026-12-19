@@ -392,6 +392,9 @@ pub struct RecordInfo {
     /// recordings made before collector status was scenario-independent.
     #[serde(default)]
     pub collectors: Vec<SnapshotCollectorStatus>,
+    /// Number of sampling records reported lost by the kernel ring buffer.
+    #[serde(default)]
+    pub lost_samples: u64,
     pub scenario_info: ScenarioInfo,
 }
 
