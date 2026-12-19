@@ -97,6 +97,10 @@ int main(int argc, char **argv) {
         measured_outer_fn(measured_iters);
         send_cmd(ctl, ack, "disable");
         setup_burn(setup_iters);
+    } else if (argc == 2 && strcmp(argv[1], "--spin") == 0) {
+        for (int r = 0; r < 50; r++) {
+            measured_outer_fn(measured_iters);
+        }
     } else {
         measured_outer_fn(measured_iters);
     }
@@ -143,7 +147,51 @@ period_dir="${CHECK_WORK}/rec-period"
 assert_sql "${period_dir}" "SELECT COUNT(*) > 0 AS has_samples FROM pmu_counters"
 note "record -c <period> captured samples"
 
-# 4. Multi-process child tracking + (pid, ip) keying + multi-PID ASLR disassembly.
+# 4a. Multi-process tree attach (`-p <parent_pid>`): works on all Linux kernels
+# including Linux < 6.12 (where kernel rejects `inherit` + `PERF_SAMPLE_READ`).
+# Verifies zero dropped child PIDs, per-(pid, ip) proc_map, and per-PID ASLR assembly.
+/bin/sh -c "\"${gate_bin}\" --spin & \"${gate_bin}\" --spin & wait" &
+tree_pid=$!
+cleanup_tree() {
+    pkill -KILL -P "${tree_pid}" 2>/dev/null || true
+    kill -9 "${tree_pid}" 2>/dev/null || true
+    wait "${tree_pid}" 2>/dev/null || true
+}
+trap cleanup_tree EXIT
+# Wait briefly for both child processes to exec `gate_bin`.
+sleep 0.25
+
+mp_attach_dir="${CHECK_WORK}/rec-multiprocess-attach"
+"${mperf}" record -s snapshot -p "${tree_pid}" --duration 600ms -F 1000 \
+    -o "${mp_attach_dir}" >"${mp_attach_dir}.out" 2>"${mp_attach_dir}.err" \
+    || { cat "${mp_attach_dir}.err" >&2; fail "multi-process attach record failed"; }
+cleanup_tree
+trap - EXIT
+
+assert_sql "${mp_attach_dir}" "
+  SELECT MAX(dropped_unmapped_pid_samples) = 0 AS no_dropped_child_pids,
+         MAX(retained_samples) > 0 AS has_samples
+  FROM recording_validity"
+assert_sql "${mp_attach_dir}" "
+  SELECT COUNT(DISTINCT pid) >= 2 AS tracked_multiple_pids
+  FROM proc_map
+  WHERE outer_func_name = 'measured_outer_fn'"
+assert_sql "${mp_attach_dir}" "
+  SELECT COUNT(DISTINCT pid) >= 2 AS metadata_per_pid
+  FROM assembly_module_metadata
+  WHERE module_path = '${gate_bin}'"
+assert_sql "${mp_attach_dir}" "
+  SELECT COUNT(DISTINCT s.pid) >= 2 AS both_pids_join_assembly
+  FROM assembly_samples s
+  JOIN assembly_lines l
+    ON l.module_path = s.module_path AND l.runtime_address = s.address
+  WHERE s.module_path = '${gate_bin}'"
+note "multi-process attach tracked children with zero dropped PIDs and per-(pid, ip) assembly"
+
+# 4b. Launched multi-process child tracking (MMAP2/FORK + inherit).
+# Linux < 6.12 rejects `inherit` combined with `PERF_SAMPLE_READ` and reports
+# that limitation explicitly in `snapshot_collectors`; enforce multi-PID child
+# assertions whenever the host kernel supports inherited sampling groups.
 mp_dir="${CHECK_WORK}/rec-multiprocess"
 mp_scenario="tma"
 if ! "${mperf}" record -s tma -F 1000 -o "${mp_dir}" -- \
@@ -165,18 +213,24 @@ assert_sql "${mp_dir}" "
   SELECT MAX(dropped_unmapped_pid_samples) = 0 AS no_dropped_child_pids,
          MAX(retained_samples) > 0 AS has_samples
   FROM recording_validity"
-assert_sql "${mp_dir}" "
-  SELECT COUNT(DISTINCT pid) >= 2 AS tracked_multiple_pids
-  FROM proc_map
-  WHERE outer_func_name = 'measured_outer_fn'"
-assert_sql "${mp_dir}" "
-  SELECT COUNT(DISTINCT pid) >= 2 AS metadata_per_pid
-  FROM assembly_module_metadata
-  WHERE module_path = '${gate_bin}'"
-assert_sql "${mp_dir}" "
-  SELECT COUNT(DISTINCT s.pid) >= 2 AS both_pids_join_assembly
-  FROM assembly_samples s
-  JOIN assembly_lines l
-    ON l.module_path = s.module_path AND l.runtime_address = s.address
-  WHERE s.module_path = '${gate_bin}'"
-note "multi-process ${mp_scenario} tracked children with zero dropped PIDs and per-(pid, ip) assembly"
+if "${mperf}" query -f json "${mp_dir}" \
+    "SELECT CASE WHEN COUNT(*) FILTER (WHERE message LIKE '%Linux < 6.12%') > 0 THEN 'yes' ELSE 'no' END AS uninherited FROM snapshot_collectors" \
+    | grep -qE '"uninherited": *"yes"'; then
+    note "launched child inheritance skipped on Linux < 6.12 (covered by multi-process attach)"
+else
+    assert_sql "${mp_dir}" "
+      SELECT COUNT(DISTINCT pid) >= 2 AS tracked_multiple_pids
+      FROM proc_map
+      WHERE outer_func_name = 'measured_outer_fn'"
+    assert_sql "${mp_dir}" "
+      SELECT COUNT(DISTINCT pid) >= 2 AS metadata_per_pid
+      FROM assembly_module_metadata
+      WHERE module_path = '${gate_bin}'"
+    assert_sql "${mp_dir}" "
+      SELECT COUNT(DISTINCT s.pid) >= 2 AS both_pids_join_assembly
+      FROM assembly_samples s
+      JOIN assembly_lines l
+        ON l.module_path = s.module_path AND l.runtime_address = s.address
+      WHERE s.module_path = '${gate_bin}'"
+    note "launched multi-process ${mp_scenario} tracked children with zero dropped PIDs and per-(pid, ip) assembly"
+fi

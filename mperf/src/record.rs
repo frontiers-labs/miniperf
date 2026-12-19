@@ -404,7 +404,9 @@ fn snapshot(
     // mappings exist before the first instruction is profiled. Attached
     // processes are live on every platform. Elsewhere the mappings only appear
     // once the child is released, and the polling loop picks them up.
-    if cfg!(target_os = "macos") || pid.is_some() {
+    if pid.is_some() {
+        publish_tree_maps(&dispatcher, recorded_pid);
+    } else if cfg!(target_os = "macos") {
         publish_process_maps(&dispatcher, recorded_pid);
     }
 
@@ -650,6 +652,22 @@ fn publish_process_maps(dispatcher: &Arc<EventDispatcher>, pid: u32) {
     }
 }
 
+/// Publish executable mappings for a live root process and every existing
+/// descendant in its process tree before attaching sampling drivers.
+fn publish_tree_maps(dispatcher: &Arc<EventDispatcher>, root_pid: u32) {
+    let mut published = HashSet::new();
+    if let Some(tree) = libprof::process_tree(root_pid) {
+        for member in tree {
+            if published.insert(member.pid) {
+                publish_process_maps(dispatcher, member.pid);
+            }
+        }
+    }
+    if published.insert(root_pid) {
+        publish_process_maps(dispatcher, root_pid);
+    }
+}
+
 fn topdown(
     dispatcher: Arc<EventDispatcher>,
     pid: Option<u32>,
@@ -712,7 +730,9 @@ fn topdown(
         attached_pid: pid,
     };
     let recorded_pid = context.root_pid();
-    if cfg!(target_os = "macos") || pid.is_some() {
+    if pid.is_some() {
+        publish_tree_maps(&dispatcher, recorded_pid);
+    } else if cfg!(target_os = "macos") {
         publish_process_maps(&dispatcher, recorded_pid);
     }
 
