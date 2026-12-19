@@ -781,13 +781,16 @@ pub(crate) fn resolve_ip<'a>(
                 .or_else(|| leaf.and_then(|frame| frame.linkage_name.clone())),
             outer_function,
             leaf_function,
-            file: leaf
+            // Match `file`/`line` to the owning `outer_func_name` (the inline
+            // call site inside the outer function), falling back to `leaf` only
+            // when the outer frame carries no source location.
+            file: outer
                 .and_then(|frame| frame.file.clone())
-                .or_else(|| outer.and_then(|frame| frame.file.clone()))
+                .or_else(|| leaf.and_then(|frame| frame.file.clone()))
                 .unwrap_or_else(|| "unknown".to_owned()),
-            line: leaf
+            line: outer
                 .and_then(|frame| frame.line)
-                .or_else(|| outer.and_then(|frame| frame.line))
+                .or_else(|| leaf.and_then(|frame| frame.line))
                 .unwrap_or_default(),
             module_path,
         }
