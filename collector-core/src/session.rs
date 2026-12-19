@@ -639,8 +639,8 @@ fn writer_loop(collector: Arc<Collector>, dir: PathBuf, queue: Arc<BufferQueue>)
                     footer: false,
                     records: records.to_vec(),
                 };
-                let before = sender.dropped_count();
-                if sender.send_sync(&batch.encode()).is_err() || sender.dropped_count() != before {
+                let packet = batch.encode();
+                if !send_allocation_packet(sender, &packet) {
                     channel_dropped_operations += records.len() as u64;
                 }
             }
@@ -684,7 +684,8 @@ fn writer_loop(collector: Arc<Collector>, dir: PathBuf, queue: Arc<BufferQueue>)
             footer: true,
             records: Vec::new(),
         };
-        let _ = sender.send_sync(&footer.encode());
+        let packet = footer.encode();
+        let _ = send_allocation_packet(&sender, &packet);
     }
     flush(&mut events, &mut events_writer);
     clock.push("end");
@@ -808,6 +809,33 @@ fn json_string(value: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// Sends an allocation batch over the shared-memory channel with bounded
+/// backpressure so bursts of allocations wait briefly for the consumer to drain
+/// instead of immediately dropping packets and invalidating lifetime attribution.
+fn send_allocation_packet(sender: &Sender<Packet>, packet: &Packet) -> bool {
+    match sender.try_send(packet) {
+        Ok(true) => return true,
+        Err(_) => return false,
+        Ok(false) => {}
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    for attempt in 0_u32.. {
+        if attempt < 16 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        match sender.try_send(packet) {
+            Ok(true) => return true,
+            Err(_) => return false,
+            Ok(false) if std::time::Instant::now() >= deadline => break,
+            Ok(false) => {}
+        }
+    }
+    let before = sender.dropped_count();
+    sender.send_sync(packet).is_ok() && sender.dropped_count() == before
 }
 
 struct ProducerGuard<'a>(&'a AtomicU64);

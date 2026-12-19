@@ -171,7 +171,7 @@ tree_pid=$!
 sleep 0.25
 
 mp_attach_dir="${p1_scratch}/rec-multiprocess-attach"
-"${mperf}" record -s snapshot -p "${tree_pid}" --duration 600ms -F 1000 \
+"${mperf}" record -s snapshot --disassemble -p "${tree_pid}" --duration 600ms -F 1000 \
     -o "${mp_attach_dir}" >"${mp_attach_dir}.out" 2>"${mp_attach_dir}.err" \
     || { cat "${mp_attach_dir}.err" >&2; fail "multi-process attach record failed"; }
 pkill -KILL -P "${tree_pid}" 2>/dev/null || true
@@ -205,13 +205,13 @@ note "multi-process attach tracked children with zero dropped PIDs and per-(pid,
 # assertions whenever the host kernel supports inherited sampling groups.
 mp_dir="${CHECK_WORK}/rec-multiprocess"
 mp_scenario="tma"
-if ! "${mperf}" record -s tma -F 1000 -o "${mp_dir}" -- \
+if ! "${mperf}" record -s tma --disassemble -F 1000 -o "${mp_dir}" -- \
     /bin/sh -c "\"${gate_bin}\" & \"${gate_bin}\" & wait" \
     >"${mp_dir}.out" 2>"${mp_dir}.err"; then
     if grep -q "needs hardware counters this host cannot open" "${mp_dir}.err"; then
         mp_scenario="snapshot"
         rm -rf "${mp_dir}"
-        "${mperf}" record -s snapshot -F 1000 -o "${mp_dir}" -- \
+        "${mperf}" record -s snapshot --disassemble -F 1000 -o "${mp_dir}" -- \
             /bin/sh -c "\"${gate_bin}\" & \"${gate_bin}\" & wait" \
             >"${mp_dir}.out" 2>"${mp_dir}.err" \
             || { cat "${mp_dir}.err" >&2; fail "multi-process snapshot record failed"; }

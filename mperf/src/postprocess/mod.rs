@@ -41,7 +41,11 @@ pub struct RecordingValidity {
 
 /// Turn a recording into the derived tables every consumer reads: one Parquet
 /// file per table in the session directory.
-pub async fn perform_postprocessing(res_dir: &Path, pb: kdam::Bar) -> Result<RecordingValidity> {
+pub async fn perform_postprocessing(
+    res_dir: &Path,
+    pb: kdam::Bar,
+    disassemble: bool,
+) -> Result<RecordingValidity> {
     let mut pb = pb;
 
     let (info, tables) = store::open_recording(res_dir)?;
@@ -54,13 +58,11 @@ pub async fn perform_postprocessing(res_dir: &Path, pb: kdam::Bar) -> Result<Rec
     match info.scenario {
         Scenario::Snapshot => {
             snapshot::process(&tables, &info, res_dir)?;
-            assembly::process(&tables, &mut pb)?;
             write_hotspots(&tables)?;
         }
         Scenario::Mem => {
             memory::process(&tables, &info, res_dir)?;
             mem_samples::process(&tables, res_dir)?;
-            assembly::process(&tables, &mut pb)?;
             write_hotspots(&tables)?;
         }
         Scenario::Roofline => {
@@ -68,13 +70,11 @@ pub async fn perform_postprocessing(res_dir: &Path, pb: kdam::Bar) -> Result<Rec
             if res_dir.join("qemu-roofline.memory.json").exists() {
                 memory::process(&tables, &info, res_dir)?;
             }
-            assembly::process(&tables, &mut pb)?;
             write_hotspots(&tables)?;
             roofline::write_chart(&tables)?;
         }
         Scenario::TMA => {
             mem_samples::process(&tables, res_dir)?;
-            assembly::process(&tables, &mut pb)?;
             tma_validity = Some(tma::process(&tables, &info.scenario_info)?);
         }
     }
@@ -82,8 +82,11 @@ pub async fn perform_postprocessing(res_dir: &Path, pb: kdam::Bar) -> Result<Rec
     write_capture_fidelity(&tables, &info)?;
     trace::write_custom_events(&tables)?;
     write_derived_metrics(&tables)?;
-    let validity = build_recording_validity(&info, &sample_stats, tma_validity.as_ref());
+    let validity = build_recording_validity(&info, &tables, &sample_stats, tma_validity.as_ref());
     write_recording_validity(&tables, &validity)?;
+    if disassemble {
+        assembly::process(&tables, &mut pb)?;
+    }
     samples::remove_raw_segments(&tables, res_dir)?;
 
     Ok(validity)
@@ -99,6 +102,7 @@ fn pct(part: u64, total: u64) -> f64 {
 
 fn build_recording_validity(
     info: &RecordInfo,
+    tables: &Tables,
     stats: &samples::SampleStats,
     tma: Option<&tma::TmaValidity>,
 ) -> RecordingValidity {
@@ -163,6 +167,26 @@ fn build_recording_validity(
                 tma.l1_residual.unwrap_or(0.0) * 100.0
             ));
         }
+    }
+    if tables.has_table("allocation_capture")
+        && let Ok((complete, produced, observed)) = tables.connection().query_row(
+            "SELECT MIN(complete)::BIGINT, SUM(produced)::BIGINT, SUM(observed_operations)::BIGINT
+             FROM allocation_capture",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?.unwrap_or(1),
+                    row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                ))
+            },
+        )
+        && complete == 0
+    {
+        let missing = produced.saturating_sub(observed);
+        warnings.push(format!(
+            "allocation capture incomplete ({missing}/{produced} ops missing), alloc_site_memory omitted to avoid ambiguous address reuse"
+        ));
     }
 
     RecordingValidity {

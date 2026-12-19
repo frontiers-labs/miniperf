@@ -6,6 +6,7 @@ mod events_export;
 mod postprocess;
 mod query;
 mod record;
+mod report;
 mod roofline;
 mod source;
 mod stat;
@@ -25,6 +26,7 @@ use events_export::do_events_export;
 use mperf_data::Scenario;
 use query::{QueryFormat, do_query};
 use record::do_record;
+use report::{ReportOptions, do_report};
 use stat::do_stat;
 
 #[derive(Parser)]
@@ -112,6 +114,9 @@ enum Commands {
         /// Capture libc allocation lifetimes; sample only stack attribution.
         #[arg(long, value_enum)]
         allocations: Option<source::AllocationMode>,
+        /// Extract function disassembly with objdump during postprocessing (opt-in; slow on large binaries).
+        #[arg(long)]
+        disassemble: bool,
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -125,6 +130,25 @@ enum Commands {
     /// that were left without a footer.
     Recover {
         result_directory: String,
+    },
+    /// Summarize a recording (validity, bottleneck, inclusive subsystems) or compare two recordings.
+    Report {
+        result_directory: String,
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = QueryFormat::Text)]
+        format: QueryFormat,
+        /// Number of top functions, loops, or allocation sites to display.
+        #[arg(long, default_value_t = report::DEFAULT_TOP, value_parser = parse_positive_usize)]
+        top: usize,
+        /// Scope breakdown to samples whose call stack contains this function substring.
+        #[arg(long, value_name = "PATTERN")]
+        subtree: Option<String>,
+        /// Show immediate callers of functions matching this substring.
+        #[arg(long, value_name = "PATTERN")]
+        callers: Option<String>,
+        /// Compare this recording against a baseline recording directory.
+        #[arg(long, value_name = "BEFORE_DIR")]
+        compare: Option<String>,
     },
     /// Run one read-only SQL query against recorded performance data.
     Query {
@@ -210,6 +234,17 @@ fn parse_positive_u64(value: &str) -> std::result::Result<u64, String> {
     Ok(parsed)
 }
 
+fn parse_positive_usize(value: &str) -> std::result::Result<usize, String> {
+    let parsed = value
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("invalid positive integer '{value}'"))?;
+    if parsed == 0 {
+        return Err("value must be greater than zero".to_string());
+    }
+    Ok(parsed)
+}
+
 fn parse_delay_ms(value: &str) -> std::result::Result<i64, String> {
     let parsed = value
         .trim()
@@ -274,6 +309,7 @@ pub async fn run() -> Result<()> {
             control,
             stack_size,
             allocations,
+            disassemble,
             command,
         } => {
             if delay == Some(-1) && control.is_none() {
@@ -323,6 +359,7 @@ pub async fn run() -> Result<()> {
                     control,
                     stack_size,
                     allocations,
+                    disassemble,
                 },
             )
             .await;
@@ -351,6 +388,23 @@ pub async fn run() -> Result<()> {
             do_events_export(Path::new(&result_directory));
             Ok(())
         }
+        Commands::Report {
+            result_directory,
+            format,
+            top,
+            subtree,
+            callers,
+            compare,
+        } => do_report(
+            &result_directory,
+            ReportOptions {
+                format,
+                top,
+                subtree,
+                callers,
+                compare,
+            },
+        ),
         Commands::Query {
             arguments,
             format,

@@ -74,7 +74,14 @@ assert_sql "${dir}" "
          COUNT(l1_validity) = 1                AS has_l1_validity,
          COUNT(min_group_samples) = 1          AS has_min_group_samples
   FROM recording_validity"
-note "tma recording evaluates hierarchical topdown and validity tables"
+[[ ! -e "${dir}/assembly_lines.parquet" ]] \
+    || fail "default TMA recording should not run eager disassembly without --disassemble"
+"${mperf}" report "${dir}" >/dev/null || fail "mperf report failed on TMA"
+"${mperf}" report -f json "${dir}" | grep -q '"tma"' \
+    || fail "mperf report -f json missing tma section"
+"${mperf}" report --compare "${dir}" "${dir}" >/dev/null \
+    || fail "mperf report --compare failed on TMA"
+note "tma recording evaluates hierarchical topdown, validity tables, and report output"
 
 # Verify --duration is honored on TMA recordings as well.
 tma_dur_dir="${CHECK_WORK}/rec-tma-duration"

@@ -714,9 +714,19 @@ fn applicable_metrics(metrics: &[Metric], counters: &[Counter]) -> Vec<Metric> {
 }
 
 fn find_counter<'a>(counters: &'a [Counter], name: &str) -> Option<&'a Counter> {
-    counters
+    if let Some(counter) = counters
         .iter()
         .find(|counter| counter.name().eq_ignore_ascii_case(name))
+    {
+        return Some(counter);
+    }
+    if name.contains('-') {
+        let normalized = name.replace('-', "_");
+        return counters
+            .iter()
+            .find(|counter| counter.name().eq_ignore_ascii_case(&normalized));
+    }
+    None
 }
 
 fn push_counter(counters: &mut Vec<Counter>, counter: Counter) {

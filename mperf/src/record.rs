@@ -75,6 +75,7 @@ pub struct RecordOptions {
     pub control: Option<libprof::ControlSpec>,
     pub stack_size: Option<u32>,
     pub allocations: crate::source::AllocationMode,
+    pub disassemble: bool,
 }
 
 struct SamplingControls<'a> {
@@ -108,6 +109,7 @@ pub async fn do_record(
         control,
         stack_size,
         allocations,
+        disassemble,
     } = options;
     eprintln!("Record profile with {scenario:?} scenario");
 
@@ -301,7 +303,7 @@ pub async fn do_record(
     kdam::term::hide_cursor()?;
 
     let pb = kdam::tqdm!(total = 100);
-    let validity = perform_postprocessing(output_directory, pb).await?;
+    let validity = perform_postprocessing(output_directory, pb, disassemble).await?;
 
     kdam::term::show_cursor()?;
 
