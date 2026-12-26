@@ -661,7 +661,7 @@ fn verdict_card(memory: &MemoryData, summary: &MemorySummary, theme: &Theme) -> 
     let architectural = summary
         .architectural_load_bytes
         .saturating_add(summary.architectural_store_bytes) as f64;
-    let amplification = (architectural > 0.0).then(|| modeled / architectural);
+    let amplification = (architectural > 0.0).then_some(modeled / architectural);
 
     ui::viz_card("verdict")
         .child(

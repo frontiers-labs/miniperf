@@ -1966,7 +1966,7 @@ impl ShellView {
 
         let summary = &session.summary;
         if let Some(ipc) = (summary.cycles > 0)
-            .then(|| summary.instructions as f64 / summary.cycles as f64)
+            .then_some(summary.instructions as f64 / summary.cycles as f64)
             .filter(|value| value.is_finite() && *value > 0.0)
         {
             tiles.push(summary_stat(
