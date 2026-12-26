@@ -18,7 +18,10 @@ use crate::{
 pub struct AsmInstruction {
     pub address: u64,
     pub text: String,
-    source: Option<InstructionSource>,
+    pub(super) source: Option<InstructionSource>,
+    pub module_id: u64,
+    pub function: Option<std::sync::Arc<str>>,
+    pub also_at: Vec<usize>,
     pub samples: u64,
     pub llc_misses: u64,
 }
@@ -129,6 +132,9 @@ pub fn load(
                     .or(recorded)
             };
             instructions.push(AsmInstruction {
+                module_id: 0,
+                function: None,
+                also_at: Vec::new(),
                 address,
                 text: as_text(&row.get::<_, Value>(2)?)
                     .unwrap_or_default()
@@ -155,6 +161,13 @@ pub fn load(
             .map(|(file, _)| file.to_path_buf())
     });
 
+    Ok(summarize(instructions, source_file))
+}
+
+pub(super) fn summarize(
+    instructions: Vec<AsmInstruction>,
+    source_file: Option<PathBuf>,
+) -> AsmListing {
     let mut line_samples = BTreeMap::<usize, u64>::new();
     let mut total_samples = 0u64;
     let mut total_llc_misses = 0u64;
@@ -169,7 +182,7 @@ pub fn load(
         }
     }
 
-    Ok(AsmListing {
+    AsmListing {
         max_line_samples: line_samples.values().copied().max().unwrap_or(0),
         max_instruction_samples: instructions
             .iter()
@@ -181,7 +194,7 @@ pub fn load(
         line_samples,
         total_samples,
         total_llc_misses,
-    })
+    }
 }
 
 fn recorded_source(

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Real recording, including a never-called definition. Reopen after removing build inputs.
+# shellcheck source=checks/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+[[ "$(uname -s)" == Linux ]] || skip "requires Linux perf"
+require_pmu
+set -e
+base=$(mktemp -d "$CHECK_WORK/navigation.XXXXXX")
+mkdir "$base/src"
+cat > "$base/src/example.c" <<'C'
+struct Item { volatile int value; };
+__attribute__((noinline)) int cold(struct Item *p) { return p->value + 7; }
+int main(void) {
+    struct Item item = {0};
+    for (int i=0; i<200000000; ++i) item.value += 1;
+    return item.value == 0;
+}
+C
+cc -g -O2 -fPIE -pie -o "$base/example" "$base/src/example.c"
+"$mperf" record -s snapshot -o "$base/result" --source "$base/src" -- "$base/example"
+mv "$base/src" "$base/moved"
+mv "$base/example" "$base/moved/"
+q() { "$mperf" query -f json "$base/result" "$@"; }
+q code files | grep 'example.c' >/dev/null
+q code source --file example.c --lines 2:2 | grep 'return p->value' >/dev/null
+q code assembly --file example.c --line 2 > "$base/asm"
+q code type --name Item | grep 'value' >/dev/null
+q "select count(*)>0 as attributed from code_events e join code_locations l on e.module_id=l.module_id and e.object_address>=l.start_address and e.object_address<l.end_address join code_files using(file_id) where relative_path like '%example.c'" > "$base/events"
+python3 - "$base" "$mperf" <<'PY'
+import json,sys,subprocess
+from pathlib import Path
+base=Path(sys.argv[1])
+a=json.loads((base/'asm').read_text())['rows']
+assert a and all(x['mnemonic'] and x['samples']==0 for x in a)
+assert json.loads((base/'events').read_text())['rows'][0]['attributed']
+r=json.loads(subprocess.check_output([sys.argv[2],'query','-f','json',base/'result','code','resolve','--module',str(a[0]['module_id']),'--address',hex(a[0]['address'])]))
+assert any(x['line']==2 for x in r['rows'])
+PY

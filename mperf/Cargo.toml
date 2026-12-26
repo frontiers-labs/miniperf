@@ -22,6 +22,7 @@ name = "mperf"
 path = "src/bin/mperf.rs"
 
 [dependencies]
+mperf-code = { path = "../mperf-code" }
 clap = { version = "4.5.23", features = ["derive"] }
 comfy-table = "7.1.3"
 num-format = "0.4.4"

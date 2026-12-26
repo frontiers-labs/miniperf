@@ -70,6 +70,12 @@ pub(super) fn ensure(shell: &mut ShellView, cx: &mut Context<ShellView>) {
     if !matches!(shell.structures.catalog, Catalog::Idle) {
         return;
     }
+    if let Some(session) = &shell.session
+        && session.code.is_some()
+    {
+        load(shell, session.result_directory.clone(), cx);
+        return;
+    }
     let binary = shell.session.as_ref().and_then(|session| {
         session
             .modules
@@ -93,7 +99,14 @@ fn load(shell: &mut ShellView, path: PathBuf, cx: &mut Context<ShellView>) {
         path: path.clone(),
     };
     cx.spawn(async move |this, cx| {
-        let loaded = cx.background_executor().spawn(async move { symbolize::type_layout::load(&path) }).await;
+        let loaded = cx.background_executor().spawn(async move {
+            if path.is_dir() {
+                let db=store::Session::open(&path)?;
+                super::code::layouts(db.connection(),&path)
+            } else {
+                Ok(symbolize::type_layout::load(&path)?)
+            }
+        }).await;
         this.update(cx, |this, cx| {
             if !matches!(&this.structures.catalog, Catalog::Loading { request: current, .. } if Arc::ptr_eq(current, &request)) { return; }
             this.structures.selected = loaded.as_ref().ok().and_then(|catalog| (!catalog.types.is_empty()).then_some(0));
@@ -368,10 +381,10 @@ pub(super) fn render(
             layout.fields.len(),
             bytes(padding(layout))
         );
-        let module = object
-            .path
+        let module = layout
+            .module
             .file_name()
-            .unwrap_or_else(|| object.path.as_os_str())
+            .unwrap_or_else(|| layout.module.as_os_str())
             .to_string_lossy();
         let build = object
             .build_id
@@ -409,7 +422,23 @@ pub(super) fn render(
                             .text_size(px(11.0))
                             .text_color(theme.muted_foreground)
                             .when_some(layout.source.as_ref(), |el, path| {
-                                el.child(path.display().to_string())
+                                let Some(line) = layout.line else {
+                                    return el.child(path.display().to_string());
+                                };
+                                let path = path.clone();
+                                el.child(
+                                    div()
+                                        .id("go-to-definition")
+                                        .cursor_pointer()
+                                        .underline()
+                                        .child(format!(
+                                            "Go to definition  {}:{line}",
+                                            path.display()
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_location(path.clone(), Some(line), cx)
+                                        })),
+                                )
                             })
                             .child(format!("{module} · {}{build}", object.architecture))
                             .when(layout.alignment.is_none(), |el| {

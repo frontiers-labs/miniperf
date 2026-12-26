@@ -850,7 +850,7 @@ impl ShellView {
             let document = self
                 .workspace
                 .sources()
-                .find(|tab| tab.frame_id == id)
+                .find(|tab| tab.frame_id == Some(id))
                 .and_then(|tab| tab.document.as_ref())
                 .ok_or_else(|| anyhow::anyhow!("allocation source tab has no document"))?;
             anyhow::ensure!(

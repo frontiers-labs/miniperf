@@ -1,3 +1,4 @@
+mod code_runtime;
 mod counter_selection;
 mod disassembly;
 mod doctor;
@@ -117,6 +118,15 @@ enum Commands {
         /// Extract function disassembly with objdump during postprocessing (opt-in; slow on large binaries).
         #[arg(long)]
         disassemble: bool,
+        /// Snapshot UTF-8 text files under this source directory (repeatable; may include secrets).
+        #[arg(long, value_name = "DIR")]
+        source: Vec<PathBuf>,
+        /// Omit a file or subtree, absolute or relative to each source directory (repeatable).
+        #[arg(long, value_name = "PATH", requires = "source")]
+        exclude_source: Vec<PathBuf>,
+        /// Omit executable code under this path from the code snapshot (repeatable).
+        #[arg(long, value_name = "PATH")]
+        exclude_module: Vec<PathBuf>,
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -154,8 +164,10 @@ enum Commands {
     Query {
         /// Result directory followed by one quoted SQL statement. Use
         /// `mperf query help` for the complete guide.
-        #[arg(value_names = ["RESULT_DIRECTORY", "SQL"], num_args = 0..=2)]
+        #[arg(value_names = ["RESULT_DIRECTORY", "SQL"], num_args = 0..=3)]
         arguments: Vec<String>,
+        #[command(flatten)]
+        code: query::CodeOptions,
         /// Output format.
         #[arg(short, long, value_enum, default_value_t = QueryFormat::Text)]
         format: QueryFormat,
@@ -310,6 +322,9 @@ pub async fn run() -> Result<()> {
             stack_size,
             allocations,
             disassemble,
+            source,
+            exclude_source,
+            exclude_module,
             command,
         } => {
             if delay == Some(-1) && control.is_none() {
@@ -360,6 +375,11 @@ pub async fn run() -> Result<()> {
                     stack_size,
                     allocations,
                     disassemble,
+                    code: mperf_code::capture::Options {
+                        source,
+                        exclude_source,
+                        exclude_module,
+                    },
                 },
             )
             .await;
@@ -407,9 +427,10 @@ pub async fn run() -> Result<()> {
         ),
         Commands::Query {
             arguments,
+            code,
             format,
             file,
             max_rows,
-        } => do_query(arguments, file, format, max_rows),
+        } => do_query(arguments, file, format, max_rows, code),
     }
 }

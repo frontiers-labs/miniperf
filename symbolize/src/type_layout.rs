@@ -29,10 +29,14 @@ pub struct ObjectLayouts {
 /// One build-specific physical type layout.
 #[derive(Clone, Debug)]
 pub struct TypeLayout {
+    /// DWARF aggregate category.
+    pub kind: String,
     /// Qualified type name.
     pub name: String,
     /// Declaring source file, when retained.
     pub source: Option<PathBuf>,
+    /// One-based definition line in the declaring source file.
+    pub line: Option<usize>,
     /// Source language named by its compilation unit.
     pub language: String,
     /// Object containing this definition.
@@ -46,7 +50,7 @@ pub struct TypeLayout {
 }
 
 /// A direct member of a structure, class, or union.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FieldLayout {
     /// Member name, or an explicit anonymous-member label.
     pub name: String,
@@ -56,6 +60,8 @@ pub struct FieldLayout {
     pub offset: Option<u64>,
     /// Member size in bytes, when resolvable.
     pub size: Option<u64>,
+    /// Absolute bit offset from the aggregate start, when supplied.
+    pub bit_offset: Option<u64>,
     /// Bitfield width; these fields cannot establish whole-byte padding.
     pub bit_size: Option<u64>,
 }
@@ -129,13 +135,34 @@ struct Node {
     ty: Option<UnitOffset<usize>>,
     offset: Option<u64>,
     bits: Option<u64>,
+    bit_offset: Option<u64>,
     count: Option<u64>,
     source: Option<PathBuf>,
+    line: Option<usize>,
     children: Vec<UnitOffset<usize>>,
 }
 
 /// Reads local DWARF without fetching debug data or substituting a sample build.
 pub fn load(path: &Path) -> Result<ObjectLayouts, LayoutError> {
+    Ok(load_linked(path)?.object)
+}
+
+/// Aggregate layouts with member references resolved by DIE identity, never by spelling.
+pub struct LinkedLayouts {
+    /// Deduplicated layouts.
+    pub object: ObjectLayouts,
+    /// For each type and member in order, the referenced aggregate's index when known.
+    pub targets: Vec<Vec<Option<usize>>>,
+}
+
+struct Definition {
+    layout: TypeLayout,
+    offset: usize,
+    references: Vec<Option<usize>>,
+}
+
+/// Read physical layouts and preserve field links across compilation units.
+pub fn load_linked(path: &Path) -> Result<LinkedLayouts, LayoutError> {
     let bytes = fs::read(path)?;
     let object = object::File::parse(bytes.as_slice())?;
     let endian = if object.is_little_endian() {
@@ -161,18 +188,44 @@ pub fn load(path: &Path) -> Result<ObjectLayouts, LayoutError> {
             .map(|id| id.iter().map(|byte| format!("{byte:02x}")).collect()),
         types: Vec::new(),
     };
+    let mut definitions = Vec::new();
     let mut units = dwarf.units();
     while let Some(header) = units.next()? {
         let unit = dwarf.unit(header)?;
-        load_unit(&dwarf, &unit, path, &mut layouts.types)?;
+        load_unit(&dwarf, &unit, path, &mut definitions)?;
     }
-    layouts
-        .types
-        .sort_by(|a, b| b.size.cmp(&a.size).then(a.name.cmp(&b.name)));
-    layouts.types.dedup_by(|a, b| {
-        a.name == b.name && a.source == b.source && a.size == b.size && a.fields == b.fields
-    });
-    Ok(layouts)
+    let order = |a: &TypeLayout, b: &TypeLayout| {
+        b.size
+            .cmp(&a.size)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.source.cmp(&b.source))
+            .then(a.line.cmp(&b.line))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.fields.cmp(&b.fields))
+            .then(a.alignment.cmp(&b.alignment))
+            .then_with(|| a.language.cmp(&b.language))
+    };
+    definitions.sort_by(|a, b| order(&a.layout, &b.layout).then(a.offset.cmp(&b.offset)));
+    let mut positions = HashMap::new();
+    let mut targets = Vec::new();
+    for definition in definitions {
+        if !layouts
+            .types
+            .last()
+            .is_some_and(|last| order(last, &definition.layout).is_eq())
+        {
+            layouts.types.push(definition.layout);
+            targets.push(definition.references);
+        }
+        positions.insert(definition.offset, layouts.types.len() - 1);
+    }
+    for field in targets.iter_mut().flatten() {
+        *field = field.and_then(|id| positions.get(&id).copied());
+    }
+    Ok(LinkedLayouts {
+        object: layouts,
+        targets,
+    })
 }
 
 fn string(
@@ -220,7 +273,7 @@ fn load_unit(
     dwarf: &Dwarf<DwarfReader<'_>>,
     unit: &Unit<DwarfReader<'_>>,
     path: &Path,
-    layouts: &mut Vec<TypeLayout>,
+    layouts: &mut Vec<Definition>,
 ) -> Result<(), gimli::Error> {
     let mut nodes = HashMap::<UnitOffset<usize>, Node>::new();
     let mut ancestors = Vec::new();
@@ -239,8 +292,10 @@ fn load_unit(
             ty: None,
             offset: None,
             bits: None,
+            bit_offset: None,
             count: None,
             source: None,
+            line: None,
             children: Vec::new(),
         };
         let mut attributes = entry.attrs();
@@ -258,11 +313,18 @@ fn load_unit(
                 gimli::DW_AT_data_member_location => node.offset = value.udata_value(),
                 gimli::DW_AT_bit_size => node.bits = value.udata_value(),
                 gimli::DW_AT_data_bit_offset => {
-                    node.offset = value.udata_value().map(|bits| bits / 8)
+                    node.bit_offset = value.udata_value();
+                    node.offset = node.bit_offset.map(|bits| bits / 8)
                 }
                 gimli::DW_AT_count => node.count = value.udata_value(),
                 gimli::DW_AT_upper_bound => {
                     node.count = value.udata_value().and_then(|bound| bound.checked_add(1))
+                }
+                gimli::DW_AT_decl_line => {
+                    node.line = value
+                        .udata_value()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| *n > 0)
                 }
                 gimli::DW_AT_decl_file => {
                     if let AttributeValue::FileIndex(index) = value {
@@ -276,11 +338,14 @@ fn load_unit(
                             gimli::DW_LANG_C
                             | gimli::DW_LANG_C89
                             | gimli::DW_LANG_C99
-                            | gimli::DW_LANG_C11 => "C",
+                            | gimli::DW_LANG_C11
+                            | gimli::DW_LANG_C17 => "C",
                             gimli::DW_LANG_C_plus_plus
                             | gimli::DW_LANG_C_plus_plus_03
                             | gimli::DW_LANG_C_plus_plus_11
-                            | gimli::DW_LANG_C_plus_plus_14 => "C++",
+                            | gimli::DW_LANG_C_plus_plus_14
+                            | gimli::DW_LANG_C_plus_plus_17
+                            | gimli::DW_LANG_C_plus_plus_20 => "C++",
                             _ => "Unknown",
                         }
                         .to_owned();
@@ -312,7 +377,7 @@ fn load_unit(
         ancestors.push(entry.offset());
         nodes.insert(entry.offset(), node);
     }
-    for node in nodes.values().filter(|node| {
+    for (offset, node) in nodes.iter().filter(|(_, node)| {
         matches!(
             node.tag,
             gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type
@@ -324,6 +389,10 @@ fn load_unit(
         if node.name.is_none() {
             continue;
         }
+        let Some(entry) = offset.to_debug_info_offset(&unit.header) else {
+            continue;
+        };
+        let mut references = Vec::new();
         let mut fields = Vec::new();
         for member in node
             .children
@@ -342,6 +411,22 @@ fn load_unit(
                     )
                 })
                 .unwrap_or_else(|| ("Unavailable".to_owned(), None));
+            let mut reference = member.ty;
+            // Follow qualifiers, typedefs, pointers and arrays until the concrete type.
+            for _ in 0..64 {
+                let Some(target) = reference.and_then(|r| nodes.get(&r)) else {
+                    break;
+                };
+                if target.ty.is_none() {
+                    break;
+                }
+                reference = target.ty;
+            }
+            references.push(
+                reference
+                    .and_then(|r| r.to_debug_info_offset(&unit.header))
+                    .map(|r| r.0),
+            );
             fields.push(FieldLayout {
                 name: member
                     .name
@@ -353,19 +438,31 @@ fn load_unit(
                     .or_else(|| (node.tag == gimli::DW_TAG_union_type).then_some(0)),
                 size: member.size.or(field_size),
                 bit_size: member.bits,
+                bit_offset: member.bit_offset,
             });
         }
         if fields.is_empty() {
             continue;
         }
-        layouts.push(TypeLayout {
-            name: node.qualified.clone(),
-            source: node.source.clone(),
-            language: language.clone(),
-            module: path.to_owned(),
-            size,
-            alignment: node.alignment,
-            fields,
+        layouts.push(Definition {
+            offset: entry.0,
+            references,
+            layout: TypeLayout {
+                kind: match node.tag {
+                    gimli::DW_TAG_class_type => "class",
+                    gimli::DW_TAG_union_type => "union",
+                    _ => "struct",
+                }
+                .to_owned(),
+                name: node.qualified.clone(),
+                source: node.source.clone(),
+                line: node.line,
+                language: language.clone(),
+                module: path.to_owned(),
+                size,
+                alignment: node.alignment,
+                fields,
+            },
         });
     }
     Ok(())

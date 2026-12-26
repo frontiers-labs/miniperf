@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Real recording, with a binary and sources unavailable after measurement.
+# shellcheck source=checks/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+[[ "$(uname -s)" == Linux ]] || skip "requires Linux perf and ELF"
+require_pmu
+root="$CHECK_WORK/code-capture"
+mkdir -p "$root/src/private" "$root/include" || fail mkdir
+cat >"$root/src/main.c" <<'C'
+#include <unistd.h>
+int main(int argc, char **argv) {
+    unlink(argv[0]);
+    unlink(argv[1]);
+    for (volatile int i = 0; i < 200000000; ++i) {}
+    return argc != 2;
+}
+C
+echo 'struct Unused { int n; };' >"$root/include/unused.h"
+cp "$root/include/unused.h" "$root/src/copy.h"
+echo 'int private;' >"$root/src/private/excluded.c"
+ln -s "$root/src/private/excluded.c" "$root/src/link.c"
+cc -O2 -g -o "$root/target" "$root/src/main.c" || fail build
+src_hash=$(sha256sum "$root/src/main.c" | cut -d' ' -f1)
+exe_hash=$(sha256sum "$root/target" | cut -d' ' -f1)
+dir="$root/result"
+"$mperf" record -s snapshot -o "$dir" --source "$root/src" --source "$root/include" \
+    --exclude-source private --exclude-module /usr -- "$root/target" "$root/src/main.c" || fail capture
+[[ ! -e "$root/src/main.c" && ! -e "$root/target" ]] || fail "fixture did not run"
+assert_sql "$dir" "SELECT count(*) = 2 AS roots FROM code_roots"
+assert_sql "$dir" "SELECT count(*) = 3 AS captured,
+    count(distinct content_hash) = 2 AS deduplicated,
+    count(*) FILTER (WHERE content_hash = '$src_hash') = 1 AS source_identity
+    FROM code_files WHERE capture_status='captured'"
+assert_sql "$dir" "SELECT count(*) > 0 AS saved_code FROM code_modules JOIN code_sections USING(module_id)
+    WHERE code_modules.content_hash = '$exe_hash' AND size > 0"
+assert_sql "$dir" "SELECT count(*) = 0 AS excluded FROM code_paths WHERE original_path LIKE '/usr/%'"
+[[ -s "$dir/code/sources/$src_hash" ]] || fail "missing source blob"
+[[ $(find "$dir/code/sources" -type f | wc -l) == 2 ]] || fail "duplicate or excluded source blob"
+note "code snapshots, identity, exclusions and deduplication ok"

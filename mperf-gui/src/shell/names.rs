@@ -92,8 +92,11 @@ impl ShellView {
         let tab = self
             .workspace
             .sources()
-            .find(|tab| tab.frame_id == frame_id)
+            .find(|tab| tab.frame_id == Some(frame_id))
             .expect("tour opened source tab");
+        if session.code.is_some() && tab.document.is_none() && tab.asm_error.is_none() {
+            return Ok(false);
+        }
         let document = tab
             .document
             .as_ref()

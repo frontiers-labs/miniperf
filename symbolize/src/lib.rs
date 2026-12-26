@@ -667,6 +667,11 @@ fn resolve_loader(loader: &Loader, address: u64, module: &Path) -> Vec<Frame> {
     resolved
 }
 
+/// Locate a matching debug companion or use the object’s own debug sections.
+pub fn debug_object(object_path: &Path) -> PathBuf {
+    find_debug_file(object_path, &BuildIdCache::default())
+}
+
 fn find_debug_file(object_path: &Path, cache: &BuildIdCache) -> PathBuf {
     let Ok(bytes) = fs::read(object_path) else {
         return object_path.to_path_buf();
@@ -674,6 +679,24 @@ fn find_debug_file(object_path: &Path, cache: &BuildIdCache) -> PathBuf {
     let Ok(object) = object::File::parse(bytes.as_slice()) else {
         return object_path.to_path_buf();
     };
+
+    if let Ok(Some(uuid)) = object.mach_uuid() {
+        if let Some(name) = object_path.file_name() {
+            let mut bundle = object_path.as_os_str().to_os_string();
+            bundle.push(".dSYM");
+            let candidate = PathBuf::from(bundle)
+                .join("Contents/Resources/DWARF")
+                .join(name);
+            if let Ok(bytes) = fs::read(&candidate) {
+                if object::File::parse(bytes.as_slice())
+                    .and_then(|debug| debug.mach_uuid())
+                    .is_ok_and(|debug_uuid| debug_uuid == Some(uuid))
+                {
+                    return candidate;
+                }
+            }
+        }
+    }
 
     if let Ok(Some((name, expected_crc))) = object.gnu_debuglink() {
         let name = OsStr::new(std::str::from_utf8(name).unwrap_or_default());

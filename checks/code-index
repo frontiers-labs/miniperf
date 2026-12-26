@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# An entirely unsampled function must still carry the inline chain and physical layout.
+# shellcheck source=checks/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+[[ "$(uname -s)" == Linux ]] || skip "Linux recording"
+require_pmu
+dir="${CHECK_WORK}/rec-code-index"
+bin="$(cc_fixture code-index)" || fail "compile"
+"${mperf}" record -s snapshot -o "${dir}" --source "${checks_root}/fixtures" -- "${bin}" || fail "record"
+rm -f "${bin}"
+assert_sql "${dir}" "
+SELECT EXISTS(
+ SELECT 1 FROM code_locations l
+ JOIN code_files f ON f.file_id=l.file_id
+ JOIN code_ranges r ON l.function_id=r.function_id
+ JOIN code_functions fn ON fn.function_id=r.function_id
+ JOIN code_inline_frames i ON i.inline_frame_id=l.inline_frame_id
+ JOIN code_inline_frames j ON j.inline_frame_id=i.parent_frame_id
+ JOIN code_functions inner_fn ON inner_fn.function_id=i.function_id
+ JOIN code_functions outer_fn ON outer_fn.function_id=j.function_id
+ WHERE f.original_path LIKE '%code-index.c' AND l.line=4 AND fn.display_name='uncalled'
+ AND inner_fn.display_name='transform' AND outer_fn.display_name='folded'
+ AND i.call_line=7 AND j.call_line=10
+ AND l.start_address>=r.start_address AND l.end_address<=r.end_address
+ AND l.start_address<l.end_address
+) AS nested_inline,
+EXISTS(
+ SELECT 1 FROM code_types t JOIN code_fields m ON t.type_id=m.type_id
+ JOIN code_types child ON m.field_type_id=child.type_id
+ JOIN code_files f ON f.file_id=t.declaration_file_id
+ WHERE t.name='Tree' AND t.size=8 AND t.declaration_line=2 AND f.original_path LIKE '%code-index.c'
+ AND m.name='leaf' AND m.byte_offset=4 AND child.name='Leaf'
+) AS member"

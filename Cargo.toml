@@ -4,6 +4,7 @@ members = [
     "collector-core",
     "libprof",
     "mperf",
+    "mperf-code",
     "mperf-data",
     "mperf-trace",
     "mperf-gui",

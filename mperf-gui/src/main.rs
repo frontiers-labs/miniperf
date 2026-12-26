@@ -29,6 +29,10 @@ struct Cli {
     /// Directory containing info.json and perf.db.
     result_directory: Option<PathBuf>,
 
+    /// Open a recorded source file on startup.
+    #[arg(long, requires = "result_directory", conflicts_with_all = ["gallery", "tour"])]
+    source_file: Option<PathBuf>,
+
     /// Open the widget gallery (design reference for the UI kit).
     #[arg(long)]
     gallery: bool,
@@ -398,6 +402,27 @@ fn run_tour(handle: gpui::WindowHandle<shell::ShellView>, step: bool, cx: &mut A
                         cx.background_executor().timer(TOUR_TAB_DWELL).await;
                     }
                     let _ = handle.update(cx, |view, _, cx| view.finish_region_tour(cx));
+                    let visit = match handle.update(cx, |view, _, cx| view.tour_code(cx)) {
+                        Ok(Ok(path)) => path,
+                        result => {
+                            eprintln!("tour: code inventory failed: {result:?}");
+                            std::process::exit(1);
+                        }
+                    };
+                    if let Some(path) = visit {
+                        let deadline = std::time::Instant::now() + TOUR_LOAD_TIMEOUT;
+                        loop {
+                            cx.background_executor().timer(TOUR_TAB_DWELL).await;
+                            match handle.update(cx, |view, _, _| view.tour_code_ready(&path)) {
+                                Ok(Ok(true)) => break,
+                                Ok(Ok(false)) if std::time::Instant::now() < deadline => {}
+                                result => {
+                                    eprintln!("tour: code display failed: {result:?}");
+                                    std::process::exit(1);
+                                }
+                            }
+                        }
+                    }
                     println!("tour: ok");
                     std::process::exit(0);
                 }
@@ -438,7 +463,7 @@ fn main() -> Result<()> {
                     })
                     .collect();
                 serde_json::json!({
-                    "name": layout.name, "source": layout.source, "language": layout.language,
+                    "name": layout.name, "source": layout.source, "line": layout.line, "language": layout.language,
                     "size": layout.size, "alignment": layout.alignment,
                     "padding": layout.padding(), "fields": fields,
                 })
@@ -486,6 +511,7 @@ fn main() -> Result<()> {
 
             let bounds = Bounds::centered(None, size(px(1240.0), px(800.0)), cx);
             let options = gpui::WindowOptions {
+                app_id: Some("mperf-gui".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some(if gallery { "mperf gallery" } else { "miniperf" }.into()),
                     appears_transparent: !gallery,
@@ -509,7 +535,14 @@ fn main() -> Result<()> {
                 let handle = cx
                     .open_window(options, |window, cx| {
                         cx.set_global(ui::Theme::from_appearance(window.appearance()));
-                        cx.new(|cx| shell::ShellView::new(initial_directory, window, cx))
+                        cx.new(|cx| {
+                            shell::ShellView::new(
+                                initial_directory,
+                                cli.source_file.clone(),
+                                window,
+                                cx,
+                            )
+                        })
                     })
                     .expect("failed to open shell window");
                 if tour {
