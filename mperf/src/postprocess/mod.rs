@@ -45,6 +45,7 @@ pub async fn perform_postprocessing(
     res_dir: &Path,
     pb: kdam::Bar,
     disassemble: bool,
+    mut capture: mperf_code::capture::Capture,
 ) -> Result<RecordingValidity> {
     let mut pb = pb;
 
@@ -87,6 +88,8 @@ pub async fn perform_postprocessing(
     if disassemble {
         assembly::process(&tables, &mut pb)?;
     }
+    let modules = capture.finish(&tables)?;
+    crate::code_runtime::runtime(&tables, &modules)?;
     samples::remove_raw_segments(&tables, res_dir)?;
 
     Ok(validity)

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 
+use mperf_code::capture::Capture;
 use mperf_data::{Event, EventType, ProcMapEntry};
 use store::{
     ClockAnchorRows, EventKind, EventRow, EventRows, MemSampleRawRow, MemSampleRawRows, MetricRow,
@@ -36,7 +37,7 @@ enum Msg {
 }
 
 pub struct DispatcherJoinHandle {
-    worker: std::thread::JoinHandle<anyhow::Result<()>>,
+    worker: std::thread::JoinHandle<anyhow::Result<Capture>>,
 }
 
 const BATCH_ROWS: usize = 8192;
@@ -378,7 +379,7 @@ impl Worker {
 }
 
 impl EventDispatcher {
-    pub fn new(output_directory: &Path) -> (Arc<Self>, DispatcherJoinHandle) {
+    pub fn new(output_directory: &Path, mut capture: Capture) -> (Arc<Self>, DispatcherJoinHandle) {
         let interner = Arc::new(Mutex::new(StringInterner::new(output_directory, None)));
         let (tx, rx) = mpsc::sync_channel::<Msg>(BATCH_ROWS);
         let mut worker = Worker::new(output_directory, interner.clone());
@@ -393,6 +394,7 @@ impl EventDispatcher {
                     }
                     Msg::MemSample(sample) => worker.consume_mem_sample(*sample),
                     Msg::Module(entry) => {
+                        capture.pin(Path::new(&entry.filename));
                         worker.modules.insert(entry);
                     }
                     Msg::Resource(sample) => worker.consume_resource(sample),
@@ -413,7 +415,8 @@ impl EventDispatcher {
                     }
                 }
             }
-            worker.finish()
+            worker.finish()?;
+            Ok(capture)
         });
         (
             Arc::new(EventDispatcher {
@@ -462,7 +465,7 @@ impl EventDispatcher {
 }
 
 impl DispatcherJoinHandle {
-    pub async fn join(self) -> anyhow::Result<()> {
+    pub async fn join(self) -> anyhow::Result<Capture> {
         let worker = self.worker;
         tokio::task::spawn_blocking(move || worker.join())
             .await?

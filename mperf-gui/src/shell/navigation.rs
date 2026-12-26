@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum DocumentId {
@@ -192,7 +193,7 @@ impl ShellView {
 
     fn activate_document(&mut self, id: DocumentId, cx: &mut Context<Self>) {
         if let Some(tab) = self.workspace.sources().find(|tab| tab.id == id) {
-            self.selected_frame = Some(tab.frame_id);
+            self.selected_frame = tab.frame_id;
         }
         self.workspace.activate(id);
         self.ensure_derived(cx);
@@ -579,52 +580,60 @@ impl ShellView {
         let available_sidebar_views = ViewId::SIDEBAR
             .into_iter()
             .filter(|view| view.is_available(session));
-        let files: BTreeSet<PathBuf> = session
-            .profile
-            .frames
-            .iter()
-            .filter_map(|frame| frame.file.as_ref().map(PathBuf::from))
-            .collect();
-        let common = files
-            .iter()
-            .next()
-            .and_then(|path| path.parent())
-            .map(|parent| {
-                let mut root = parent.to_path_buf();
-                while !files.iter().all(|path| path.starts_with(&root)) {
-                    if !root.pop() {
+        let entries = if let Some(code) = &session.code
+            && !code.local_sources
+        {
+            code.sidebar(&self.expanded_folders)
+        } else {
+            let files: BTreeSet<_> = session
+                .profile
+                .frames
+                .iter()
+                .filter_map(|f| f.file.as_ref().map(PathBuf::from))
+                .collect();
+            let common = files
+                .first()
+                .and_then(|p| p.parent())
+                .map(|p| {
+                    let mut root = p.to_path_buf();
+                    while !files.iter().all(|p| p.starts_with(&root)) && root.pop() {}
+                    root
+                })
+                .unwrap_or_default();
+            let files: BTreeMap<PathBuf, PathBuf> = files
+                .into_iter()
+                .map(|p| (p.strip_prefix(&common).unwrap_or(&p).to_path_buf(), p))
+                .collect();
+            let mut directories = BTreeSet::new();
+            let mut entries = Vec::new();
+            for (relative, path) in files {
+                let components: Vec<_> = relative.components().collect();
+                for (depth, component) in components.iter().enumerate() {
+                    let directory = path
+                        .ancestors()
+                        .nth(components.len() - depth - 1)
+                        .unwrap_or(&path)
+                        .to_path_buf();
+                    let is_file = depth + 1 == components.len();
+                    if !is_file && !directories.insert(directory.clone()) {
+                        if !self.expanded_folders.contains(&directory) {
+                            break;
+                        }
+                        continue;
+                    }
+                    entries.push((
+                        directory.clone(),
+                        component.as_os_str().to_string_lossy().into_owned(),
+                        depth,
+                        is_file,
+                    ));
+                    if !is_file && !self.expanded_folders.contains(&directory) {
                         break;
                     }
-                }
-                root
-            })
-            .unwrap_or_default();
-        let mut directories = BTreeSet::new();
-        let mut entries = Vec::new();
-        for path in files {
-            let relative = path.strip_prefix(&common).unwrap_or(&path);
-            let components: Vec<_> = relative.components().collect();
-            let mut directory = common.clone();
-            for (depth, component) in components.iter().enumerate() {
-                directory.push(component.as_os_str());
-                let is_file = depth + 1 == components.len();
-                if !is_file && !directories.insert(directory.clone()) {
-                    if !self.expanded_folders.contains(&directory) {
-                        break;
-                    }
-                    continue;
-                }
-                entries.push((
-                    directory.clone(),
-                    component.as_os_str().to_string_lossy().into_owned(),
-                    depth,
-                    is_file,
-                ));
-                if !is_file && !self.expanded_folders.contains(&directory) {
-                    break;
                 }
             }
-        }
+            entries
+        };
         let active = self.workspace.active.clone();
         div()
             .flex()
@@ -737,21 +746,14 @@ impl ShellView {
                                         .size(px(16.0)),
                                 )
                                 .child(div().min_w(px(0.0)).truncate().child(name))
+                                .tooltip(ui::tooltip::text_tooltip(path.display().to_string()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if is_file {
                                         let id = DocumentId::File(path.clone());
                                         if this.workspace.position(&id).is_some() {
                                             this.activate_document(id, cx);
-                                        } else if let Some(frame_id) =
-                                            this.session.as_ref().and_then(|session| {
-                                                session.profile.frames.iter().position(|frame| {
-                                                    frame.file.as_ref().is_some_and(|file| {
-                                                        std::path::Path::new(file) == path
-                                                    })
-                                                })
-                                            })
-                                        {
-                                            this.open_source_tab(frame_id, cx);
+                                        } else {
+                                            this.open_location(path.clone(), None, cx);
                                         }
                                     } else if !this.expanded_folders.remove(&path) {
                                         this.expanded_folders.insert(path.clone());

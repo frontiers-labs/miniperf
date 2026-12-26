@@ -52,6 +52,7 @@ enum Value {
     Float(f64),
     String(String),
     Binary(Vec<u8>),
+    Json(JsonValue),
 }
 
 impl From<DuckValue> for Value {
@@ -98,12 +99,26 @@ struct JsonColumn {
     ty: &'static str,
 }
 
+mod code;
+pub use code::CodeOptions;
+
 pub fn do_query(
     arguments: Vec<String>,
     file: Option<String>,
     format: QueryFormat,
     max_rows: usize,
+    code: CodeOptions,
 ) -> Result<()> {
+    if let [dir, keyword, operation] = arguments.as_slice()
+        && keyword == "code"
+    {
+        let (info, tables) = store::open_recording(Path::new(dir))?;
+        let result = code.run(Path::new(dir), &tables, operation, file, max_rows)?;
+        return display(result, format, max_rows, &info);
+    }
+    if code != CodeOptions::default() || arguments.len() > 2 {
+        bail!("expected RESULT_DIRECTORY code OPERATION; see mperf query help")
+    }
     if arguments.as_slice() == ["help"] && file.is_none() {
         print!("{QUERY_GUIDE}");
         return Ok(());
@@ -142,9 +157,18 @@ pub fn do_query(
     let (info, session) = store::open_recording(result_directory)?;
 
     let result = execute(session.connection(), &sql, max_rows)?;
+    display(result, format, max_rows, &info)
+}
+
+fn display(
+    result: QueryResult,
+    format: QueryFormat,
+    max_rows: usize,
+    info: &RecordInfo,
+) -> Result<()> {
     match format {
         QueryFormat::Text => {
-            let formats = known_formats(&info);
+            let formats = known_formats(info);
             print!("{}", render_text(&result, max_rows, &formats));
         }
         QueryFormat::Json => {
@@ -343,6 +367,7 @@ fn render_text(
 fn format_value(value: &Value, format: &ValueFormat) -> String {
     match value {
         Value::Null => "NULL".to_owned(),
+        Value::Json(value) => value.to_string(),
         Value::Binary(bytes) => encode_blob(bytes),
         Value::String(value) => value.clone(),
         Value::Integer(value) => value.to_formatted_string(&Locale::en),
@@ -433,6 +458,7 @@ fn infer_column_type(rows: &[Vec<Value>], index: usize) -> &'static str {
     for value in rows {
         let ty = match value[index] {
             Value::Null => continue,
+            Value::Json(_) => "json",
             Value::Binary(_) => "binary",
             Value::Float(_) => "number",
             Value::Integer(_) | Value::Unsigned(_) => "integer",
@@ -452,6 +478,7 @@ fn infer_column_type(rows: &[Vec<Value>], index: usize) -> &'static str {
 fn json_value(value: &Value) -> Result<JsonValue> {
     Ok(match value {
         Value::Null => JsonValue::Null,
+        Value::Json(value) => value.clone(),
         Value::Binary(bytes) => JsonValue::String(encode_blob(bytes)),
         Value::String(value) => JsonValue::String(value.clone()),
         Value::Integer(value) => JsonValue::from(*value),
@@ -475,6 +502,17 @@ fn encode_blob(bytes: &[u8]) -> String {
 }
 
 const QUERY_GUIDE: &str = r#"mperf query — read-only SQL guide
+
+Recorded code navigation (supports -f json and --max-rows):
+  mperf query DIR code files
+  mperf query DIR code source --file PATH --lines 1:40
+  mperf query DIR code assembly --file PATH --line 12
+  mperf query DIR code assembly --module ID --address 0x1200
+  mperf query DIR code resolve --module ID --address 0x1200
+  mperf query DIR code type --name NAME
+  mperf query DIR code functions
+Use --file-id instead of --file for ambiguous paths. Addresses are object virtual addresses.
+
 
 Start with `mperf report RESULTS` (and `--subtree`, `--callers`, `--compare`)
 for validity, TMA hierarchy, inclusive subsystems, and before/after diffs. Use

@@ -8,6 +8,44 @@ mperf record -s tma -o results/run-1 -- ./workload --input data.bin
 
 The scenario decides what is collected. This chapter covers what all scenarios share. The [Scenarios](scenarios.md) chapter helps you choose one.
 
+## Keep source and executable code with the recording
+
+Build with debug information, then name each source directory you want to keep.
+
+```sh
+mperf record -s snapshot -o out --source ./src --source ./include \
+  --exclude-source private --exclude-module /opt/vendor -- ./build/myapp
+mperf-gui out
+mperf query out code files
+```
+
+**Check the contents before sharing a recording.** Each source root includes
+regular UTF-8 text files without NUL bytes, including configuration files and
+unused headers. The walk skips symbolic links, version control directories
+(`.git`, `.hg`, `.svn`) and the output directory. Repeat `--exclude-source`
+for files or subtrees. Relative exclusions apply under every root. Absolute
+exclusions apply to that path. Source contents are read before measurement.
+Without `--source`, the recording can still contain source paths from debug
+information.
+
+By default, miniperf also saves executable sections of accessible recorded
+modules. Repeat `--exclude-module` with a binary path or directory to omit its
+code. This does not remove its samples or paths from the runtime tables.
+Copy the **entire** recording directory, including `code/`. It holds compressed,
+content-addressed source and executable bytes. Repeated contents share storage.
+
+The Files sidebar opens captured sources. Click a line to reveal its instructions
+or click an instruction to find its source. Use Structures to open the definition
+when the compiler recorded a file and line. Source checksums are compared when
+available. An unknown verification status means the compiler did not provide
+sufficient evidence to verify this copy. A mismatch means line numbers may
+refer to a different revision.
+
+The index uses DWARF and available symbol tables. Optimization can eliminate
+code and debug records. Stripped modules may only expose machine code.
+The optional `--disassemble` switch additionally writes the older sampled
+assembly tables. The indexed viewer decodes code directly from the recording.
+
 ## What happens during a recording
 
 1. `mperf` resolves the best available hardware mechanism for the scenario and prints it:

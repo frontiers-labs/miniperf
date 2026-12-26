@@ -793,12 +793,15 @@ impl ShellView {
     }
 
     /// Exercises the allocation data and normal source-tab path on a real recording.
-    pub fn tour_allocations(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
+    pub fn tour_allocations(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Option<(u64, usize)>> {
         let Some(session) = self.session.clone() else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(data) = &session.allocations else {
-            return Ok(());
+            return Ok(None);
         };
         anyhow::ensure!(data.error.is_none(), "allocation data: {:?}", data.error);
         anyhow::ensure!(
@@ -840,29 +843,46 @@ impl ShellView {
                     session.profile.frames[**id]
                         .file
                         .as_ref()
-                        .is_some_and(|file| std::path::Path::new(file).is_file())
+                        .is_some_and(|file| {
+                            let path = std::path::Path::new(file);
+                            if let Some(code) = &session.code
+                                && !code.local_sources
+                            {
+                                code.files
+                                    .get(&code.resolve(path))
+                                    .is_some_and(|f| f.captured)
+                            } else {
+                                path.is_file()
+                            }
+                        })
                 })
                 .map(|id| (*stack, *id))
         });
         if let Some((stack, id)) = source {
             self.allocation_stack = Some(stack);
             self.open_source_tab(id, cx);
-            let document = self
-                .workspace
-                .sources()
-                .find(|tab| tab.frame_id == id)
-                .and_then(|tab| tab.document.as_ref())
-                .ok_or_else(|| anyhow::anyhow!("allocation source tab has no document"))?;
-            anyhow::ensure!(
-                document.error.is_none() && !document.lines.is_empty(),
-                "allocation source failed: {:?}",
-                document.error
-            );
-            println!(
-                "tour: allocation_source {}",
-                serde_json::json!({"stack_id":stack,"frame_id":id,"source":document.path})
-            );
         }
-        Ok(())
+        Ok(source)
+    }
+
+    pub fn allocation_source_ready(&self, stack: u64, id: usize) -> anyhow::Result<bool> {
+        let tab = self
+            .workspace
+            .sources()
+            .find(|tab| tab.frame_id == Some(id))
+            .ok_or_else(|| anyhow::anyhow!("allocation source tab missing"))?;
+        let Some(document) = tab.document.as_ref() else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            document.error.is_none() && !document.lines.is_empty(),
+            "allocation source failed: {:?}",
+            document.error
+        );
+        println!(
+            "tour: allocation_source {}",
+            serde_json::json!({"stack_id":stack,"frame_id":id,"source":document.path})
+        );
+        Ok(true)
     }
 }

@@ -929,9 +929,9 @@ fn read_roofline_section(
                 let duration_ns: Option<i64> = row.get(7)?;
                 let total_ops = scalar_ops.saturating_add(vector_ops);
                 let vector_pct =
-                    (total_ops > 0).then(|| vector_ops as f64 / total_ops as f64 * 100.0);
+                    (total_ops > 0).then_some(vector_ops as f64 / total_ops as f64 * 100.0);
                 let arithmetic_intensity =
-                    (traffic_bytes > 0).then(|| total_ops as f64 / traffic_bytes as f64);
+                    (traffic_bytes > 0).then_some(total_ops as f64 / traffic_bytes as f64);
                 let duration_ms = duration_ns.map(|ns| ns as f64 / 1_000_000.0);
                 Ok(RooflineLoopRow {
                     function_name: func,
@@ -1180,7 +1180,7 @@ fn analyze_stacks(
         }
     }
 
-    totals.ipc = (totals.cycles > 0).then(|| totals.instructions as f64 / totals.cycles as f64);
+    totals.ipc = (totals.cycles > 0).then_some(totals.instructions as f64 / totals.cycles as f64);
 
     let total_cycles_f = totals.cycles.max(1) as f64;
     let mut all_functions: Vec<FunctionRow> = funcs
@@ -1192,7 +1192,7 @@ fn analyze_stacks(
                 .max_by_key(|(_, c)| *c)
                 .map(|(name, _)| name);
             let ipc = (acc.self_cycles > 0 && acc.self_instructions > 0)
-                .then(|| acc.self_instructions as f64 / acc.self_cycles as f64);
+                .then_some(acc.self_instructions as f64 / acc.self_cycles as f64);
             let tma_l1 = per_func_tma.get(&func_name).cloned();
             FunctionRow {
                 func_name,
@@ -1285,7 +1285,7 @@ fn analyze_stacks(
 fn build_comparison(before: &Report, after: &Report, top: usize) -> ComparisonReport {
     let delta_cycles = after.totals.cycles.saturating_sub(before.totals.cycles);
     let delta_cycles_pct = (before.totals.cycles > 0)
-        .then(|| delta_cycles as f64 / before.totals.cycles as f64 * 100.0);
+        .then_some(delta_cycles as f64 / before.totals.cycles as f64 * 100.0);
     let delta_instructions_pct = (before.totals.instructions > 0).then(|| {
         (after.totals.instructions - before.totals.instructions) as f64
             / before.totals.instructions as f64

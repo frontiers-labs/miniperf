@@ -6,6 +6,49 @@ mperf query results/tma 'SELECT func_name, total, ipc FROM tma ORDER BY total DE
 
 A recording is a directory of Parquet tables. `mperf query` opens it in an in-memory DuckDB database with one view per table and runs one read-only statement. It is the tool for questions the viewers do not ask, for scripts, and for comparing runs.
 
+## Navigate recorded code
+
+Use the IDs in the output to follow a result. IDs are local to one recording.
+Source lines start at one and both endpoints of a line range are included.
+
+```sh
+mperf query out code files -f json
+mperf query out code source --file parser.cpp --lines 40:80
+mperf query out code assembly --file-id 2 --line 42 -f json
+mperf query out code functions --module 1
+mperf query out code assembly --module 1 --address 0x1220 --max-rows 12
+mperf query out code resolve --module 1 --address 0x1220
+mperf query out code type --name Parser
+```
+
+Use a known instruction boundary for address-based disassembly. Addresses here
+are object virtual addresses. `code resolve` walks from the innermost source
+location to its callers. File-based assembly lists each instruction once. The `contexts` array
+contains matching source lines and inline call sites.
+Count measurements using `code_events` or `code_samples` before joining source
+locations to avoid counting the same sample twice.
+
+```sql
+SELECT module_id, object_address, count(*) AS samples
+FROM code_events
+WHERE tid = 17 AND timestamp BETWEEN 100000 AND 200000
+GROUP BY module_id, object_address
+ORDER BY samples DESC
+```
+
+`code_paths` and `code_mappings` relate module identities to runtime mappings.
+`code_events` holds attributable measurements and `code_samples` groups them
+by process, module and object address. The underlying module records lack
+load and unload timestamps. When multiple distinct mappings match a process
+and IP, miniperf omits that ambiguous attribution. Original PMU rows remain
+available in `pmu_counters`.
+
+Inspect `code_modules`, `code_sections`, `code_roots`, `code_files`,
+`code_file_paths`, `code_functions`, `code_ranges`, `code_locations`,
+`code_inline_frames`, `code_types` and `code_fields` with SQL. Address intervals
+include the start and exclude the end. Older recordings without the code index
+still support their original queries.
+
 ## Statements
 
 One statement per call. `SELECT`, `VALUES`, `WITH ... SELECT`, `EXPLAIN`, and read-only `PRAGMA` are accepted, with the full DuckDB dialect: joins, window functions, aggregates, `QUALIFY`, list functions. Anything that writes is rejected, and so is a second statement after a semicolon. Semicolons inside strings and comments are fine.

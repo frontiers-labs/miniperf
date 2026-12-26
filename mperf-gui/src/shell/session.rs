@@ -55,6 +55,7 @@ pub struct ThreadLanes {
 }
 
 pub struct ShellSession {
+    pub(super) code: Option<super::code::Inventory>,
     pub result_directory: PathBuf,
     pub name: String,
     pub command_name: Option<String>,
@@ -193,6 +194,11 @@ impl ShellSession {
             profile.recording_range = regions.range;
         }
         let has_assembly = super::asm::has_assembly(connection);
+        let code = if session.has_table("code_files") {
+            Some(super::code::Inventory::load(connection)?)
+        } else {
+            None
+        };
         let snapshot = SnapshotData::load(connection, record_info.logical_cpu_count);
         let memory = load_memory(connection, &record_info);
         let allocations = crate::allocations::AllocationData::load(connection, &mut profile);
@@ -292,6 +298,7 @@ impl ShellSession {
         let pinned_tracks = tracks.as_ref().map(pin_tracks).unwrap_or_default();
 
         Ok(Self {
+            code,
             result_directory,
             name,
             command_name,

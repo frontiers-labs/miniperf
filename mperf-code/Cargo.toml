@@ -1,0 +1,25 @@
+[package]
+name = "mperf-code"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+anyhow = "1"
+miniperf-store = { path = "../store" }
+symbolize = { package = "miniperf-symbolize", path = "../symbolize" }
+object = "0.36.7"
+gimli = "0.31.1"
+capstone = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+md-5 = "0.10"
+hex = "0.4"
+zstd = "0.13"
+same-file = "1"
+tempfile = "3"

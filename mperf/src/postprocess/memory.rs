@@ -139,7 +139,7 @@ pub(crate) fn process(tables: &Tables, record_info: &RecordInfo, res_dir: &Path)
         ("process_modeled", "process")
     };
     let achieved_gbytes_per_second =
-        (duration_ns != 0).then(|| primary_total as f64 / duration_ns as f64);
+        (duration_ns != 0).then_some(primary_total as f64 / duration_ns as f64);
     let calibration = record_info.cpu_info.memory_calibration.as_deref();
     let peak = calibration.map(|value| value.gbytes_per_second);
     let utilization = achieved_gbytes_per_second
@@ -147,7 +147,7 @@ pub(crate) fn process(tables: &Tables, record_info: &RecordInfo, res_dir: &Path)
         .filter(|(_, peak)| *peak > 0.0)
         .map(|(achieved, peak)| achieved / peak);
     let cold_fraction = (artifact.references != 0)
-        .then(|| artifact.cold_references as f64 / artifact.references as f64);
+        .then_some(artifact.cold_references as f64 / artifact.references as f64);
 
     let rss_samples = parse_rss_samples(&res_dir.join("memory-rss.txt"))?;
     let peak_rss = rss_samples.iter().map(|(_, rss)| *rss).max();

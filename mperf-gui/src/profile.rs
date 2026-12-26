@@ -40,6 +40,7 @@ impl ProfileFrame {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ProfileSample {
+    pub(crate) ip: Option<u64>,
     pub(crate) timestamp_ns: u64,
     pub(crate) process_id: u32,
     pub(crate) thread_id: u32,
@@ -221,6 +222,11 @@ fn load_profile(connection: &Connection) -> Result<ProfileData> {
             .map(quoted)
             .unwrap_or_else(|| "1.0 AS confidence".to_string()),
     );
+    selected_columns.push(
+        find_column(&sample_columns, "ip")
+            .map(quoted)
+            .unwrap_or_else(|| "NULL AS ip".to_owned()),
+    );
     selected_columns.extend(dynamic_columns.iter().map(|column| quoted(&column.name)));
 
     let query = format!(
@@ -240,7 +246,7 @@ fn load_profile(connection: &Connection) -> Result<ProfileData> {
         .next()
         .context("failed to read a timestamped profile sample")?
     {
-        let row = row_values(row, 6 + dynamic_columns.len())
+        let row = row_values(row, 7 + dynamic_columns.len())
             .context("failed to read a timestamped profile sample")?;
         let timestamp_ns = required_nonnegative_u64(&row[0], "pmu_counters.timestamp")?;
         let process_id = required_u32(&row[1], "pmu_counters.process_id")?;
@@ -259,10 +265,11 @@ fn load_profile(connection: &Connection) -> Result<ProfileData> {
         let counters = dynamic_columns
             .iter()
             .enumerate()
-            .map(|(offset, column)| numeric_counter(&row[6 + offset], &column.name))
+            .map(|(offset, column)| numeric_counter(&row[7 + offset], &column.name))
             .collect::<Result<Vec<_>>>()?;
 
         samples.push(ProfileSample {
+            ip: as_u64(&row[6]),
             timestamp_ns,
             process_id,
             thread_id,

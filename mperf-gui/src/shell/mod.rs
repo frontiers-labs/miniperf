@@ -1,5 +1,7 @@
 mod allocations;
 mod asm;
+mod code;
+mod code_tour;
 mod cores;
 mod derived;
 mod flame;
@@ -289,22 +291,54 @@ enum SortKey {
 }
 
 struct SourceTab {
+    request: Arc<()>,
     id: DocumentId,
-    frame_id: usize,
+    frame_id: Option<usize>,
     title: String,
     document: Option<SourceDocument>,
     scroll: UniformListScrollHandle,
+    assembly_scroll: UniformListScrollHandle,
+    show_mappings: bool,
+    show_misses: bool,
     source_horizontal: gpui::ScrollHandle,
     assembly_horizontal: gpui::ScrollHandle,
     asm: Option<Arc<asm::AsmListing>>,
     asm_error: Option<String>,
     function_menu_open: bool,
+    function_row: Option<usize>,
     /// Source line under the cursor, overridden by `pinned_line` when set.
     hovered_line: Option<usize>,
     pinned_line: Option<usize>,
 }
 
 impl SourceTab {
+    fn new(
+        id: DocumentId,
+        frame_id: Option<usize>,
+        title: String,
+        document: Option<SourceDocument>,
+    ) -> Self {
+        Self {
+            request: Arc::new(()),
+            id,
+            frame_id,
+            title,
+            document,
+            scroll: UniformListScrollHandle::new(),
+            assembly_scroll: UniformListScrollHandle::new(),
+            show_mappings: true,
+            show_misses: false,
+            source_horizontal: gpui::ScrollHandle::new(),
+            assembly_horizontal: gpui::ScrollHandle::new(),
+            asm: None,
+            asm_error: None,
+            function_menu_open: false,
+            function_row: None,
+            hovered_line: None,
+            pinned_line: None,
+        }
+    }
+
     fn active_line(&self) -> Option<usize> {
         self.pinned_line.or(self.hovered_line)
     }
@@ -317,6 +351,7 @@ pub struct ShellView {
     recent_results: Vec<PathBuf>,
 
     session: Option<Arc<ShellSession>>,
+    initial_source: Option<PathBuf>,
     session_generation: u64,
     loading: Option<PathBuf>,
     load_error: Option<String>,
@@ -377,6 +412,7 @@ pub struct ShellView {
 impl ShellView {
     pub fn new(
         initial_directory: Option<PathBuf>,
+        initial_source: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -439,6 +475,7 @@ impl ShellView {
             override_dark,
             recent_results: recent::load(),
             session: None,
+            initial_source,
             session_generation: 0,
             loading: None,
             load_error: None,
@@ -560,6 +597,9 @@ impl ShellView {
         self.structures = Default::default();
         self.expanded_folders.clear();
         self.refresh_analysis(cx);
+        if let Some(path) = self.initial_source.take() {
+            self.open_location(path, None, cx);
+        }
     }
 
     fn pick_recording(&mut self, cx: &mut Context<Self>) {
@@ -604,6 +644,56 @@ impl ShellView {
     /// Invalidates every derived dataset and recomputes what the open tab needs.
     fn refresh_analysis(&mut self, cx: &mut Context<Self>) {
         self.filter_generation += 1;
+        if let Some(session) = self.session.clone()
+            && session.code.is_some()
+        {
+            let filter = self.filter.clone();
+            let generation = self.filter_generation;
+            let listings = self
+                .workspace
+                .sources()
+                .filter_map(|tab| Some((tab.request.clone(), tab.asm.clone()?)))
+                .collect::<Vec<_>>();
+            if !listings.is_empty() {
+                cx.spawn(async move |this, cx| {
+                    let results = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let counts = code::counts(&session, &filter.resolve(&session));
+                            listings
+                                .into_iter()
+                                .map(|(key, listing)| {
+                                    (
+                                        key,
+                                        Arc::new(code::with_counts(
+                                            listing.as_ref().clone(),
+                                            &counts,
+                                        )),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        if generation != this.filter_generation {
+                            return;
+                        }
+                        for (request, listing) in results {
+                            if let Some(tab) = this
+                                .workspace
+                                .sources_mut()
+                                .find(|t| Arc::ptr_eq(&t.request, &request))
+                            {
+                                tab.asm = Some(listing);
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
         self.flame_zoom = None;
         self.flame_hover = None;
         self.ensure_derived(cx);
@@ -954,6 +1044,154 @@ impl ShellView {
         cx.notify();
     }
 
+    fn open_indexed(
+        &mut self,
+        session: Arc<ShellSession>,
+        frame_id: Option<usize>,
+        path: Option<PathBuf>,
+        line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(code) = session.code.as_ref() else {
+            return;
+        };
+        let frame = frame_id.and_then(|id| session.profile.frames.get(id));
+        let function = frame.and_then(|f| Some((f.module.clone()?, f.name.clone())));
+        let (id, title) = if let Some(path) = &path {
+            self.expanded_folders
+                .extend(path.ancestors().skip(1).map(PathBuf::from));
+            (DocumentId::File(path.clone()), path.display().to_string())
+        } else if let Some(frame) = frame {
+            (DocumentId::Function(frame.id), frame.friendly_name.clone())
+        } else {
+            return;
+        };
+        let mut tab = SourceTab::new(id, frame_id, title, None);
+        tab.pinned_line = line;
+        let focus = line
+            .or_else(|| frame.and_then(|f| f.line.map(|n| n as usize)))
+            .unwrap_or(1);
+        let file = path
+            .as_ref()
+            .and_then(|path| code.files.get(path))
+            .map(|f| f.id);
+        let request = tab.request.clone();
+        let filter = self.filter.clone();
+        let generation = self.filter_generation;
+        self.workspace.open(Document::Source(Box::new(tab)));
+        self.selected_frame = frame_id;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (document, listing) = cx
+                .background_executor()
+                .spawn(async move {
+                    let dir = &session.result_directory;
+                    let document = path.as_ref().map(|path| {
+                        if session.code.as_ref().is_some_and(|c| c.local_sources) {
+                            SourceDocument::load(SourceLocation {
+                                path: path.clone(),
+                                line: focus,
+                            })
+                        } else if let Some(file) =
+                            session.code.as_ref().and_then(|c| c.files.get(path))
+                        {
+                            code::document(dir, path.clone(), file, focus)
+                        } else {
+                            SourceDocument {
+                                path: path.clone(),
+                                lines: Vec::new(),
+                                focus_line: focus,
+                                error: Some("Source not captured in this recording".into()),
+                            }
+                        }
+                    });
+                    let listing = code::listing(dir, file.zip(path), function).map(|listing| {
+                        code::apply_filter(&session, &filter.resolve(&session), listing)
+                    });
+                    (document, listing)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let Some(tab) = this
+                    .workspace
+                    .sources_mut()
+                    .find(|t| Arc::ptr_eq(&t.request, &request))
+                else {
+                    return;
+                };
+                tab.document = document;
+                match listing {
+                    Ok(listing) => {
+                        let listing = if generation != this.filter_generation
+                            && let Some(session) = &this.session
+                        {
+                            code::apply_filter(session, &this.filter.resolve(session), listing)
+                        } else {
+                            listing
+                        };
+                        tab.asm = Some(Arc::new(listing));
+                    }
+                    Err(e) => tab.asm_error = Some(format!("{e:#}")),
+                }
+                source_view::scroll_to_function(tab);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_location(&mut self, path: PathBuf, line: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.clone()
+            && let Some(code) = &session.code
+        {
+            let path = code.resolve(&path);
+            let frame = session.profile.frames.iter().position(|f| {
+                f.file
+                    .as_ref()
+                    .is_some_and(|f| code.resolve(std::path::Path::new(f)) == path)
+            });
+            self.open_indexed(session, frame, Some(path), line, cx);
+            return;
+        }
+        self.expanded_folders
+            .extend(path.ancestors().skip(1).map(PathBuf::from));
+        let frame = self.session.as_ref().and_then(|session| {
+            session.profile.frames.iter().position(|frame| {
+                frame.file.as_deref().map(std::path::Path::new) == Some(path.as_path())
+            })
+        });
+        if let Some(id) = frame {
+            self.open_source_tab(id, cx);
+            if let Some(line) = line
+                && let Some(tab) = self
+                    .workspace
+                    .sources_mut()
+                    .find(|t| t.frame_id == Some(id))
+            {
+                tab.pinned_line = Some(line);
+                source_view::scroll_to_function(tab);
+            }
+        } else {
+            let document = SourceDocument::load(SourceLocation {
+                path: path.clone(),
+                line: line.unwrap_or(1),
+            });
+            let mut tab = SourceTab::new(
+                DocumentId::File(path.clone()),
+                None,
+                path.display().to_string(),
+                Some(document),
+            );
+            tab.pinned_line = line;
+            tab.asm_error = Some("No recorded instructions for this file".into());
+            source_view::scroll_to_function(&tab);
+            self.workspace.open(Document::Source(Box::new(tab)));
+            self.selected_frame = None;
+            cx.notify();
+        }
+    }
+
     fn open_source_tab(&mut self, frame_id: usize, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
@@ -961,6 +1199,15 @@ impl ShellView {
         let Some(frame) = session.profile.frames.get(frame_id) else {
             return;
         };
+        if let Some(code) = &session.code {
+            let path = frame
+                .file
+                .as_ref()
+                .map(|f| code.resolve(std::path::Path::new(f)));
+            let line = frame.line.map(|n| n as usize);
+            self.open_indexed(session, Some(frame_id), path, line, cx);
+            return;
+        }
         let (id, title, document) = if let Some(file) = &frame.file {
             let path = PathBuf::from(file);
             let document = SourceDocument::load(SourceLocation {
@@ -975,20 +1222,7 @@ impl ShellView {
                 None,
             )
         };
-        let mut tab = SourceTab {
-            id,
-            frame_id,
-            title,
-            document,
-            scroll: UniformListScrollHandle::new(),
-            source_horizontal: gpui::ScrollHandle::new(),
-            assembly_horizontal: gpui::ScrollHandle::new(),
-            asm: None,
-            asm_error: None,
-            function_menu_open: false,
-            hovered_line: None,
-            pinned_line: None,
-        };
+        let mut tab = SourceTab::new(id, Some(frame_id), title, document);
         if session.has_assembly
             && let Some(module) = frame.module.clone()
         {
@@ -1014,7 +1248,7 @@ impl ShellView {
                     let Some(tab) = this
                         .workspace
                         .sources_mut()
-                        .find(|tab| tab.frame_id == frame_id)
+                        .find(|tab| tab.frame_id == Some(frame_id))
                     else {
                         return;
                     };
@@ -1050,11 +1284,9 @@ impl ShellView {
     /// Whether double-clicking this function can open anything worth showing.
     fn frame_has_source(&self, frame_id: usize) -> bool {
         self.session.as_ref().is_some_and(|session| {
-            session
-                .profile
-                .frames
-                .get(frame_id)
-                .is_some_and(|frame| frame.file.is_some() || session.has_assembly)
+            session.profile.frames.get(frame_id).is_some_and(|frame| {
+                frame.file.is_some() || session.has_assembly || session.code.is_some()
+            })
         })
     }
 
@@ -1734,7 +1966,7 @@ impl ShellView {
 
         let summary = &session.summary;
         if let Some(ipc) = (summary.cycles > 0)
-            .then(|| summary.instructions as f64 / summary.cycles as f64)
+            .then_some(summary.instructions as f64 / summary.cycles as f64)
             .filter(|value| value.is_finite() && *value > 0.0)
         {
             tiles.push(summary_stat(

@@ -76,6 +76,7 @@ pub struct RecordOptions {
     pub stack_size: Option<u32>,
     pub allocations: crate::source::AllocationMode,
     pub disassemble: bool,
+    pub code: mperf_code::capture::Options,
 }
 
 struct SamplingControls<'a> {
@@ -110,6 +111,7 @@ pub async fn do_record(
         stack_size,
         allocations,
         disassemble,
+        code,
     } = options;
     eprintln!("Record profile with {scenario:?} scenario");
 
@@ -173,7 +175,19 @@ pub async fn do_record(
         mperf_data::CpuInfo::default()
     };
 
-    let (dispatcher, join_handle) = EventDispatcher::new(output_directory);
+    let mut capture = code.start(output_directory)?;
+    if let Some(target) = command.first().and_then(|name| which::which(name).ok()) {
+        // Match the kernel's spelling for ./program. Path keys ignore interior
+        // dot components, but the persisted SQL join compares strings.
+        capture.pin(&target.components().collect::<std::path::PathBuf>());
+    }
+    if cfg!(target_os = "linux")
+        && let Some(pid) = pid
+        && let Ok(target) = std::fs::read_link(format!("/proc/{pid}/exe"))
+    {
+        capture.pin(&target);
+    }
+    let (dispatcher, join_handle) = EventDispatcher::new(output_directory, capture);
 
     // Held, not propagated: the writer thread owns files under the output
     // directory, so it has to be shut down before anything acts on a failure.
@@ -236,7 +250,7 @@ pub async fn do_record(
 
     drop(dispatcher);
 
-    join_handle.join().await?;
+    let capture = join_handle.join().await?;
 
     let RecordingOutcome {
         info,
@@ -303,7 +317,7 @@ pub async fn do_record(
     kdam::term::hide_cursor()?;
 
     let pb = kdam::tqdm!(total = 100);
-    let validity = perform_postprocessing(output_directory, pb, disassemble).await?;
+    let validity = perform_postprocessing(output_directory, pb, disassemble, capture).await?;
 
     kdam::term::show_cursor()?;
 

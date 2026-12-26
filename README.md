@@ -33,6 +33,8 @@ for the GUI, the collector library, and the QEMU and DynamoRIO bundles.
 mperf stat -- ./workload                       # count events, like perf stat
 mperf stat --topdown -l 2 -- ./workload        # top-down tree
 mperf record -s tma -o out -- ./workload       # hotspots with stall attribution
+mperf record -s snapshot -o run --source ./src -- ./workload  # capture source text too
+mperf query run code files -f json             # browse recorded files
 mperf record -s snapshot -o out --duration 30s -p PID   # USE-method survey of a process tree
 mperf record -s mem -o out -- ./workload       # working set, miss-ratio curve, DRAM traffic
 mperf record -s roofline -o out -- ./kernel    # loops against calibrated ceilings
