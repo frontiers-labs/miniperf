@@ -374,7 +374,23 @@ fn run_tour(handle: gpui::WindowHandle<shell::ShellView>, step: bool, cx: &mut A
                         }
                     }
                     match handle.update(cx, |view, _, cx| view.tour_allocations(cx)) {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(None)) => {}
+                        Ok(Ok(Some((stack, id)))) => {
+                            let deadline = std::time::Instant::now() + TOUR_LOAD_TIMEOUT;
+                            loop {
+                                cx.background_executor().timer(TOUR_TAB_DWELL).await;
+                                match handle.update(cx, |view, _, _| {
+                                    view.allocation_source_ready(stack, id)
+                                }) {
+                                    Ok(Ok(true)) => break,
+                                    Ok(Ok(false)) if std::time::Instant::now() < deadline => {}
+                                    result => {
+                                        eprintln!("tour: allocation source failed: {result:?}");
+                                        std::process::exit(1);
+                                    }
+                                }
+                            }
+                        }
                         result => {
                             eprintln!("tour: allocations failed: {result:?}");
                             std::process::exit(1);
